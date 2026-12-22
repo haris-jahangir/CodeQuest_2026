@@ -2,6 +2,7 @@
 import math
 import time
 import json
+from backend import db
 from backend.db import get_db
 
 PRIORITY_BASE_IMPACT = {
@@ -71,20 +72,11 @@ def update_user_trust(conn, user_id, delta, reason, issue_id=None):
     c.execute("INSERT INTO trust_ledger (user_id, delta, reason, issue_id, created_at) VALUES (?, ?, ?, ?, ?)",
               (user_id, delta, reason, issue_id, now))
 
-    # Recalculate trust score as base 50 + sum of deltas
-    total_delta = c.execute("SELECT COALESCE(SUM(delta), 0) FROM trust_ledger WHERE user_id = ?",
-                            (user_id,)).fetchone()[0]
-    new_score = clamp(50.0 + total_delta, 0.0, 100.0)
-
-    # If user has done several positive actions, remove is_new flag
+    # The trg_trust_sync trigger recomputes users.trust_score from the ledger (50 + SUM(delta), clamped 0..100).
     action_count = c.execute("SELECT COUNT(*) FROM trust_ledger WHERE user_id = ?", (user_id,)).fetchone()[0]
-    is_new = 0 if action_count >= 3 else None
-
-    if is_new is not None:
-        c.execute("UPDATE users SET trust_score = ?, is_new = ? WHERE id = ?", (new_score, is_new, user_id))
-    else:
-        c.execute("UPDATE users SET trust_score = ? WHERE id = ?", (new_score, user_id))
-    return new_score
+    if action_count >= 3:
+        c.execute("UPDATE users SET is_new = 0 WHERE id = ?", (user_id,))
+    return c.execute("SELECT trust_score FROM users WHERE id = ?", (user_id,)).fetchone()[0]
 
 
 def calculate_crowd_priority(conn, issue_id):
@@ -102,7 +94,7 @@ def calculate_crowd_priority(conn, issue_id):
         return 0.0, ""
 
     priority = issue["priority"]
-    base_impact = PRIORITY_BASE_IMPACT.get(priority, 40.0)
+    base_impact = db.base_impact(c, priority)
 
     # Fetch all distinct affected members
     members = c.execute("SELECT user_id FROM memberships WHERE issue_id = ?", (issue_id,)).fetchall()
@@ -144,8 +136,7 @@ def calculate_crowd_priority(conn, issue_id):
         "weights": weight_details[:5],
     }
 
-    c.execute("UPDATE issues SET priority_score = ?, base_impact = ? WHERE id = ?",
-              (round(score, 2), base_impact, issue_id))
+    c.execute("UPDATE issues SET priority_score = ? WHERE id = ?", (round(score, 2), issue_id))
     return round(score, 2), rank_explanation
 
 
@@ -171,8 +162,7 @@ def check_and_flag_brigading(conn, issue_id):
             detail = f"Brigading detected: {len(recent_new_votes)} new accounts voted within 30 seconds. Vote weights discounted by 80%."
             c.execute("INSERT INTO flags (target_type, target_id, kind, detail, created_at) VALUES (?, ?, ?, ?, ?)",
                       ("issue", str(issue_id), "brigading", detail, now))
-            c.execute("INSERT INTO audit_log (actor_id, actor_name, action, target_type, target_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                      ("system", "Security Sentinel", "FLAG_BRIGADING", "issue", str(issue_id), detail, now))
+            db.add_audit(c, "system", "FLAG_BRIGADING", "issue", str(issue_id), detail, now)
 
             # Penalize brigading accounts
             for r in recent_new_votes:
@@ -235,16 +225,14 @@ def evaluate_resolution_voting(conn, issue_id):
         note_text = (f"Resolution disputed and REOPENED by affected students. "
                      f"{num_disputers} disputers (weighted disputes: {disputes_sum:.2f} vs confirms: {confirms_sum:.2f}). "
                      f"Reopen count: {reopen_count}.")
-        c.execute("INSERT INTO notes (issue_id, author_id, author_name, text, kind, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                  (issue_id, "system", "ReportFix Voting System", note_text, "reopen", now))
+        db.add_note(c, issue_id, "system", note_text, "reopen", now)
 
         # If reopened 3 times, escalate to Admin with SLA flag
         if reopen_count >= 3:
             esc_detail = f"Issue #{issue_id} has been reopened 3 times! Escalated to Administrator for intervention."
             c.execute("INSERT INTO flags (target_type, target_id, kind, detail, created_at) VALUES (?, ?, ?, ?, ?)",
                       ("issue", str(issue_id), "sla_escalation", esc_detail, now))
-            c.execute("INSERT INTO audit_log (actor_id, actor_name, action, target_type, target_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                      ("system", "Voting Engine", "ESCALATION_ADMIN", "issue", str(issue_id), esc_detail, now))
+            db.add_audit(c, "system", "ESCALATION_ADMIN", "issue", str(issue_id), esc_detail, now)
 
         calculate_crowd_priority(conn, issue_id)
         return {
@@ -291,40 +279,15 @@ def close_issue_vote(conn, issue_id, admin_id="system"):
     if reporter:
         update_user_trust(conn, reporter["user_id"], 3.0, "Report successfully resolved and verified", issue_id)
 
-    c.execute("INSERT INTO notes (issue_id, author_id, author_name, text, kind, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-              (issue_id, admin_id, "System / Admin", "Voting cycle concluded. Issue marked CLOSED.", "status_change", now))
-    c.execute("INSERT INTO audit_log (actor_id, actor_name, action, target_type, target_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-              (admin_id, "Admin/System", "CLOSE_ISSUE", "issue", str(issue_id), "Issue successfully verified and closed", now))
+    db.add_note(c, issue_id, admin_id, "Voting cycle concluded. Issue marked CLOSED.", "status_change", now)
+    db.add_audit(c, admin_id, "CLOSE_ISSUE", "issue", str(issue_id), "Issue successfully verified and closed", now)
     return True
 
 
 def get_department_reliability(conn):
-    """Computes resolution reliability score per department (confirm vs dispute ratio)."""
-    c = conn.cursor()
-    depts = ["EE", "CSE", "IS", "Library", "Cafeteria", "Labs"]
-    result = []
-    for dept in depts:
-        total_resolved = c.execute("""
-            SELECT COUNT(*) FROM issues WHERE department = ? AND status IN ('Resolved', 'Closed', 'Reopened')
-        """, (dept,)).fetchone()[0]
-
-        reopened = c.execute("""
-            SELECT COUNT(*) FROM issues WHERE department = ? AND reopen_count > 0
-        """, (dept,)).fetchone()[0]
-
-        closed = c.execute("""
-            SELECT COUNT(*) FROM issues WHERE department = ? AND status = 'Closed'
-        """, (dept,)).fetchone()[0]
-
-        reliability_pct = round(((closed) / total_resolved * 100), 1) if total_resolved > 0 else 100.0
-        result.append({
-            "department": dept,
-            "total_resolved": total_resolved,
-            "confirmed_closed": closed,
-            "reopened": reopened,
-            "reliability_pct": reliability_pct
-        })
-    return result
+    """Resolution reliability per department. The whole calculation is the v_dept_reliability view."""
+    rows = conn.execute("SELECT * FROM v_dept_reliability ORDER BY department").fetchall()
+    return [dict(r) for r in rows]
 
 
 def get_admin_summary(conn):
@@ -337,15 +300,7 @@ def get_admin_summary(conn):
     dept_stats = get_department_reliability(conn)
 
     # Hotspots: places with multiple issues
-    hotspots = c.execute("""
-        SELECT place, COUNT(*) as count
-        FROM issues
-        WHERE confidential = 0
-        GROUP BY place
-        HAVING count >= 2
-        ORDER BY count DESC
-        LIMIT 5
-    """).fetchall()
+    hotspots = c.execute("SELECT place, issue_count AS count FROM v_hotspots WHERE issue_count >= 2 LIMIT 5").fetchall()
 
     hotspots_list = [{"place": h["place"], "issue_count": h["count"]} for h in hotspots]
 

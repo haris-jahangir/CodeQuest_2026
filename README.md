@@ -5,6 +5,19 @@
 
 ---
 
+## Database project (CS-220)
+
+This repository is also the CS-220 Database Systems semester project. The database is the star:
+3NF schema (`backend/schema.sql`), 9 triggers, 8 views, partial unique indexes, and an in-app
+**Database tab** (Admin) with an Integrity Lab, a read-only Query Lab and the live ERD.
+
+- Full report with ERD, normalization steps, constraints, queries, problems faced, viva Q&A: [`docs/DATABASE_REPORT.md`](docs/DATABASE_REPORT.md) (Word version: `docs/ReportFix_Database_Report.docx`)
+- All INSERT / UPDATE / DELETE / SELECT statements: [`sql/queries.sql`](sql/queries.sql)
+- `pip install -r requirements.txt`, then `python run.py`, `python test_app.py`, `python test_db.py`, `python loadtest.py`
+- `backend/server.py` is the original in-memory prototype and is not used by `run.py`.
+
+---
+
 ## 🚀 Quick Start (Under 5 Seconds)
 
 ### Option 1: Double Click

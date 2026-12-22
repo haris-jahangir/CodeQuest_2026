@@ -192,9 +192,9 @@ def run_load_test(num_reports=1000):
         if r["type"] == "confidential":
             confidential_count += 1
             c.execute("""
-                INSERT INTO issues (place, issue_type, department, priority, priority_score, base_impact, reason, status, confidential, injection_flagged, reopen_count, created_at, updated_at, triage_explanation)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (r["place"], "confidential_welfare", "Admin (Welfare)", 2, 70.0, 70.0, "Confidential report", "New", 1, 0, 0, now, now, "{}"))
+                INSERT INTO issues (place, issue_type, department, priority, priority_score, reason, status, confidential, injection_flagged, reopen_count, created_at, updated_at, triage_explanation)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (r["place"], "confidential_welfare", "Admin (Welfare)", 2, 70.0, "Confidential report", "New", 1, 0, 0, now, now, "{}"))
             continue
 
         for it in r["items"]:
@@ -214,9 +214,9 @@ def run_load_test(num_reports=1000):
                     c.execute("UPDATE issues SET priority_score = priority_score + 0.1 WHERE id = ?", (issue_id,))
                 else:
                     c.execute("""
-                        INSERT INTO issues (place, issue_type, department, priority, priority_score, base_impact, reason, status, confidential, created_at, updated_at, triage_explanation)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, ("Lab 3", "wifi", "IS", 3, 40.0, 40.0, "Lab 3 WiFi", "New", 0, now, now, "{}"))
+                        INSERT INTO issues (place, issue_type, department, priority, priority_score, reason, status, confidential, created_at, updated_at, triage_explanation)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, ("Lab 3", "wifi", "IS", 3, 40.0, "Lab 3 WiFi", "New", 0, now, now, "{}"))
                     issue_id = c.lastrowid
                 lab3_wifi_issues.add(issue_id)
 
@@ -227,9 +227,9 @@ def run_load_test(num_reports=1000):
                     issue_id = row[0]
                 else:
                     c.execute("""
-                        INSERT INTO issues (place, issue_type, department, priority, priority_score, base_impact, reason, status, confidential, created_at, updated_at, triage_explanation)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, ("Lab 3", "ac", "Labs", 3, 40.0, 40.0, "Lab 3 AC", "New", 0, now, now, "{}"))
+                        INSERT INTO issues (place, issue_type, department, priority, priority_score, reason, status, confidential, created_at, updated_at, triage_explanation)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, ("Lab 3", "ac", "Labs", 3, 40.0, "Lab 3 AC", "New", 0, now, now, "{}"))
                     issue_id = c.lastrowid
                 lab3_ac_issues.add(issue_id)
 

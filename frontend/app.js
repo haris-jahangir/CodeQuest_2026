@@ -16,7 +16,7 @@ async function api(method, path, body) {
   const r = await fetch(path, { method, headers: { 'Content-Type': 'application/json', 'X-User-Id': st.me }, body: body ? JSON.stringify(body) : undefined });
   let j = {};
   try { j = await r.json(); } catch (e) { /* ignore */ }
-  if (!r.ok) { const err = new Error(j.error || ('HTTP ' + r.status)); err.status = r.status; throw err; }
+  if (!r.ok) { const err = new Error(j.error || j.detail || ('HTTP ' + r.status)); err.status = r.status; throw err; }
   return j;
 }
 function toast(msg, bad) { const t = h('div', { class: 'card ' + (bad ? 'warn' : 'ok'), style: 'position:fixed;right:12px;bottom:12px;z-index:9;max-width:360px' }, msg); document.body.append(t); setTimeout(() => t.remove(), 3500); }
@@ -27,7 +27,7 @@ const meUser = () => st.users.find((u) => u.id === st.me) || {};
 const TABS = {
   student: ['Report', 'My issues', 'Board', 'Trending', 'My trust', 'How it works'],
   staff: ['Queue', 'How it works'],
-  admin: ['Dashboard', 'Welfare (confidential)', 'Students & trust', 'Audit log', 'How it works'],
+  admin: ['Dashboard', 'Welfare (confidential)', 'Students & trust', 'Audit log', 'Database', 'How it works'],
 };
 
 async function loadUsers() { st.users = (await api('GET', '/api/users')).users; if (!st.users.find((u) => u.id === st.me)) st.me = st.users[0].id; }
@@ -164,8 +164,42 @@ async function viewTrust(m, uid) {
       t.ledger.map((e) => h('tr', {}, h('td', {}, fmt(e.ts)), h('td', {}, (e.delta > 0 ? '+' : '') + e.delta), h('td', {}, e.reason), h('td', {}, e.issue || ''))))));
 }
 
+const dbs = { integrity: null, queries: null, sel: 0, sql: '', result: null, err: null };
+async function viewDatabase(m) {
+  const sch = await api('GET', '/api/db/schema');
+  if (!dbs.queries) { dbs.queries = (await api('GET', '/api/db/queries')).queries; dbs.sql = dbs.queries[0].sql; }
+  m.append(h('div', { class: 'card' }, h('b', {}, 'Database: SQLite, 3NF. '),
+    sch.tables.length + ' tables, ' + sch.views.length + ' views, ' + sch.triggers.length + ' triggers, ' + sch.indexes.length + ' indexes. ',
+    h('button', { class: 'act good', onclick: () => guard(async () => { await api('POST', '/api/db/demo'); dbs.integrity = null; toast('Demo story loaded through the real API'); }) }, 'Load demo data'),
+    h('a', { href: '/erd.svg', target: '_blank', style: 'margin-left:8px' }, 'Open ERD'),
+    h('div', { class: 'small' }, 'Loading demo data resets the database first. Everything below reads the live database.')));
+  const ibtn = h('button', { class: 'act danger', onclick: () => guard(async () => { dbs.integrity = await api('GET', '/api/db/integrity'); }) }, 'Attack the database');
+  const ic = h('div', { class: 'card' }, h('b', {}, 'Integrity lab. '), 'Tries to break each rule inside a transaction that is rolled back (your data is untouched). ', ibtn);
+  if (dbs.integrity) {
+    ic.append(h('div', { class: dbs.integrity.passed === dbs.integrity.total ? 'ok' : 'warn' }, dbs.integrity.passed + ' of ' + dbs.integrity.total + ' rules held.'),
+      h('table', {}, h('tr', {}, h('th', {}, 'Attack'), h('th', {}, 'Mechanism'), h('th', {}, 'Rule'), h('th', {}, 'What the database said'), h('th', {}, '')),
+        dbs.integrity.results.map((r) => h('tr', {}, h('td', {}, r.title), h('td', {}, r.mechanism), h('td', {}, r.rule), h('td', { class: 'small' }, r.response), h('td', { class: r.passed ? 'ok' : 'warn' }, r.passed ? 'PASS' : 'FAIL')))));
+  }
+  m.append(ic);
+  const sel = h('select', { onchange: (e) => { dbs.sel = +e.target.value; dbs.sql = dbs.queries[dbs.sel].sql; dbs.result = null; dbs.err = null; refresh(); } },
+    dbs.queries.map((q, i) => h('option', { value: i, selected: i === dbs.sel }, q.title)));
+  const ta = h('textarea', { style: 'min-height:110px;font-family:Consolas,monospace', oninput: (e) => { dbs.sql = e.target.value; } }); ta.value = dbs.sql;
+  const qc = h('div', { class: 'card' }, h('b', {}, 'Query lab (read-only). '), 'Pick a main retrieval query or write your own SELECT. Confidential tables are blocked by an SQLite authorizer.', h('div', {}, sel), ta,
+    h('button', { class: 'act', onclick: async () => { try { dbs.result = await api('POST', '/api/db/query', { sql: dbs.sql }); dbs.err = null; } catch (e) { dbs.err = e.message; dbs.result = null; } refresh(); } }, 'Run'));
+  if (dbs.err) qc.append(h('div', { class: 'warn' }, dbs.err));
+  if (dbs.result) qc.append(h('div', { class: 'small' }, dbs.result.rows.length + ' row(s)'), h('table', {}, h('tr', {}, dbs.result.columns.map((c) => h('th', {}, c))), dbs.result.rows.map((r) => h('tr', {}, r.map((v) => h('td', {}, v === null ? 'NULL' : v))))));
+  m.append(qc);
+  m.append(h('div', { class: 'card' }, h('b', {}, 'Schema (live from sqlite_master)'),
+    sch.tables.map((t) => h('details', {}, h('summary', {}, t.name + '  (' + t.rows + ' rows)'),
+      h('table', {}, h('tr', {}, h('th', {}, 'Column'), h('th', {}, 'Type'), h('th', {}, 'Key'), h('th', {}, 'NOT NULL'), h('th', {}, 'Default')),
+        t.columns.map((c) => h('tr', {}, h('td', {}, c.name), h('td', {}, c.type), h('td', {}, (c.pk ? 'PK ' : '') + (t.foreign_keys.find((f) => f.from === c.name) ? 'FK -> ' + t.foreign_keys.find((f) => f.from === c.name).to : '')), h('td', {}, c.notnull ? 'yes' : ''), h('td', {}, c.default === null ? '' : c.default)))))),
+    h('details', {}, h('summary', {}, 'Triggers (' + sch.triggers.length + ')'), sch.triggers.map((t) => h('pre', { class: 'small' }, t.sql))),
+    h('details', {}, h('summary', {}, 'Views (' + sch.views.length + ')'), sch.views.map((t) => h('pre', { class: 'small' }, t.sql)))));
+}
+
 async function render() {
   const role = meUser().role; const m = $('#main');
+  if (st.tab === 'Database' && st.autorefresh) return;
   const a = document.activeElement;
   if (a && ['INPUT', 'TEXTAREA', 'SELECT'].includes(a.tagName) && st.autorefresh) return;
   const frag = document.createElement('div');
@@ -190,6 +224,8 @@ async function render() {
         frag.append(h('table', {}, h('tr', {}, h('th', {}, 'Student'), h('th', {}, 'Trust'), h('th', {}, 'Vote weight'), h('th', {}, 'New?')),
           d.users.map((u) => h('tr', {}, h('td', {}, u.name), h('td', {}, u.trust), h('td', {}, u.weight), h('td', {}, u.new ? 'yes' : 'no')))));
         for (const u of d.users.slice(-3)) await viewTrust(frag, u.id);
+      } else if (st.tab === 'Database') {
+        await viewDatabase(frag);
       } else if (st.tab === 'Audit log') {
         const a2 = await api('GET', '/api/audit');
         frag.append(h('table', {}, h('tr', {}, h('th', {}, 'Time'), h('th', {}, 'Actor'), h('th', {}, 'Action'), h('th', {}, 'Target'), h('th', {}, 'Detail')),

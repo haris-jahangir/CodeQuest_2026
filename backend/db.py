@@ -1,12 +1,46 @@
-"""SQLite Database Manager for ReportFix.
-Supports WAL mode, schema initialization, seeding, and clean resets.
+"""SQLite database manager for ReportFix.
+
+The schema lives in schema.sql (3NF, constraints, triggers, views). This module loads it,
+seeds the reference data, and offers small helpers so every caller writes notes and audit
+rows the same way.
 """
 import os
 import sqlite3
 import time
-import json
 
-DB_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "reportfix.db")
+DB_PATH = os.environ.get("REPORTFIX_DB") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "reportfix.db")
+SCHEMA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schema.sql")
+
+# --- reference data (these become rows in the lookup tables) -----------------------------
+DEPARTMENTS = [
+    ("EE", "Electrical Engineering", 1),
+    ("CSE", "Computer Science & Engineering", 1),
+    ("IS", "Information Systems", 1),
+    ("Library", "Library", 1),
+    ("Cafeteria", "Cafeteria", 1),
+    ("Labs", "Laboratories", 1),
+    ("Admin (Welfare)", "Administration - Welfare Desk", 0),
+    ("Needs Rerouting", "Awaiting Admin Rerouting", 0),
+]
+PRIORITY_LEVELS = [(1, "P1 Critical", 100.0), (2, "P2 High", 70.0), (3, "P3 Normal", 40.0), (4, "P4 Low", 15.0)]
+STATUSES = [("New", 1), ("Acknowledged", 1), ("In Progress", 1), ("Resolved", 1),
+            ("Reopened", 1), ("Closed", 0), ("Rejected (Fake)", 0)]
+TRANSITIONS = [
+    ("New", "Acknowledged"), ("New", "In Progress"), ("New", "Resolved"), ("New", "Rejected (Fake)"),
+    ("Acknowledged", "In Progress"), ("Acknowledged", "Resolved"), ("Acknowledged", "Rejected (Fake)"),
+    ("In Progress", "Acknowledged"), ("In Progress", "Resolved"), ("In Progress", "Rejected (Fake)"),
+    ("Resolved", "Closed"), ("Resolved", "Reopened"), ("Resolved", "In Progress"), ("Resolved", "Rejected (Fake)"),
+    ("Reopened", "Acknowledged"), ("Reopened", "In Progress"), ("Reopened", "Resolved"),
+    ("Reopened", "Closed"), ("Reopened", "Rejected (Fake)"),
+]
+TABLES_IN_DROP_ORDER = [
+    "confidential_reveals", "flags", "audit_log", "notes", "trust_ledger", "votes", "memberships",
+    "reports", "issues", "places", "users", "status_transitions", "issue_statuses", "issue_types",
+    "priority_levels", "departments",
+]
+VIEWS = ["v_public_issues", "v_issue_crowd", "v_vote_tally", "v_dept_reliability", "v_hotspots",
+         "v_timeline", "v_audit_readable", "v_trust_mismatch"]
 
 
 def get_db():
@@ -17,175 +51,59 @@ def get_db():
     return conn
 
 
+def add_note(c, issue_id, author_id, text, kind, now=None):
+    c.execute("INSERT INTO notes (issue_id, author_id, text, kind, created_at) VALUES (?, ?, ?, ?, ?)",
+              (issue_id, author_id, text, kind, now or time.time()))
+
+
+def add_audit(c, actor_id, action, target_type, target_id, detail, now=None):
+    c.execute("INSERT INTO audit_log (actor_id, action, target_type, target_id, detail, created_at) "
+              "VALUES (?, ?, ?, ?, ?, ?)",
+              (actor_id, action, target_type, str(target_id), detail, now or time.time()))
+
+
+def base_impact(c, level):
+    row = c.execute("SELECT base_impact FROM priority_levels WHERE level = ?", (level,)).fetchone()
+    return row[0] if row else 40.0
+
+
 def init_db():
     conn = get_db()
+    with open(SCHEMA_PATH, encoding="utf-8") as f:
+        conn.executescript(f.read())
     c = conn.cursor()
+    c.executemany("INSERT OR IGNORE INTO departments VALUES (?, ?, ?)", DEPARTMENTS)
+    c.executemany("INSERT OR IGNORE INTO priority_levels VALUES (?, ?, ?)", PRIORITY_LEVELS)
+    c.executemany("INSERT OR IGNORE INTO issue_statuses VALUES (?, ?)", STATUSES)
+    c.executemany("INSERT OR IGNORE INTO status_transitions VALUES (?, ?)", TRANSITIONS)
+    from backend import triage
+    c.executemany("INSERT OR IGNORE INTO issue_types VALUES (?, ?)", list(triage.TYPE_LABEL.items()))
+    conn.commit()
+    conn.close()
 
-    c.execute("""
-    CREATE TABLE IF NOT EXISTS users (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        role TEXT NOT NULL,
-        department TEXT,
-        trust_score REAL DEFAULT 50.0,
-        is_new INTEGER DEFAULT 0,
-        created_at REAL NOT NULL
-    )""")
 
-    c.execute("""
-    CREATE TABLE IF NOT EXISTS places (
-        id TEXT PRIMARY KEY,
-        canonical_name TEXT NOT NULL,
-        owner_dept TEXT NOT NULL
-    )""")
-
-    c.execute("""
-    CREATE TABLE IF NOT EXISTS issues (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        place TEXT NOT NULL,
-        issue_type TEXT NOT NULL,
-        department TEXT NOT NULL,
-        priority INTEGER NOT NULL,
-        priority_score REAL NOT NULL,
-        base_impact REAL NOT NULL,
-        reason TEXT NOT NULL,
-        status TEXT NOT NULL,
-        confidential INTEGER DEFAULT 0,
-        injection_flagged INTEGER DEFAULT 0,
-        reopen_count INTEGER DEFAULT 0,
-        vote_cycle INTEGER DEFAULT 0,
-        created_at REAL NOT NULL,
-        updated_at REAL NOT NULL,
-        resolved_at REAL,
-        closed_at REAL,
-        triage_explanation TEXT NOT NULL,
-        recurrence_id INTEGER DEFAULT NULL
-    )""")
-
-    c.execute("CREATE INDEX IF NOT EXISTS idx_issues_dept ON issues(department);")
-    c.execute("CREATE INDEX IF NOT EXISTS idx_issues_status ON issues(status);")
-    c.execute("CREATE INDEX IF NOT EXISTS idx_issues_place_type ON issues(place, issue_type, status);")
-
-    c.execute("""
-    CREATE TABLE IF NOT EXISTS reports (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        issue_id INTEGER NOT NULL,
-        user_id TEXT NOT NULL,
-        raw_text TEXT NOT NULL,
-        normalized_text TEXT NOT NULL,
-        created_at REAL NOT NULL,
-        FOREIGN KEY(issue_id) REFERENCES issues(id) ON DELETE CASCADE
-    )""")
-
-    c.execute("""
-    CREATE TABLE IF NOT EXISTS memberships (
-        issue_id INTEGER NOT NULL,
-        user_id TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        joined_at REAL NOT NULL,
-        PRIMARY KEY (issue_id, user_id),
-        FOREIGN KEY(issue_id) REFERENCES issues(id) ON DELETE CASCADE,
-        FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
-    )""")
-
-    c.execute("""
-    CREATE TABLE IF NOT EXISTS votes (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        issue_id INTEGER NOT NULL,
-        user_id TEXT NOT NULL,
-        cycle_no INTEGER NOT NULL,
-        choice TEXT NOT NULL,
-        weight REAL NOT NULL,
-        comment TEXT,
-        created_at REAL NOT NULL,
-        UNIQUE (issue_id, user_id, cycle_no),
-        FOREIGN KEY(issue_id) REFERENCES issues(id) ON DELETE CASCADE,
-        FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
-    )""")
-
-    c.execute("""
-    CREATE TABLE IF NOT EXISTS trust_ledger (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id TEXT NOT NULL,
-        delta REAL NOT NULL,
-        reason TEXT NOT NULL,
-        issue_id INTEGER,
-        created_at REAL NOT NULL,
-        FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
-    )""")
-
-    c.execute("""
-    CREATE TABLE IF NOT EXISTS notes (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        issue_id INTEGER NOT NULL,
-        author_id TEXT NOT NULL,
-        author_name TEXT NOT NULL,
-        text TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        created_at REAL NOT NULL,
-        FOREIGN KEY(issue_id) REFERENCES issues(id) ON DELETE CASCADE
-    )""")
-
-    c.execute("""
-    CREATE TABLE IF NOT EXISTS audit_log (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        actor_id TEXT NOT NULL,
-        actor_name TEXT NOT NULL,
-        action TEXT NOT NULL,
-        target_type TEXT NOT NULL,
-        target_id TEXT NOT NULL,
-        detail TEXT NOT NULL,
-        created_at REAL NOT NULL
-    )""")
-
-    c.execute("""
-    CREATE TABLE IF NOT EXISTS flags (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        target_type TEXT NOT NULL,
-        target_id TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        detail TEXT NOT NULL,
-        created_at REAL NOT NULL
-    )""")
-
-    c.execute("""
-    CREATE TABLE IF NOT EXISTS confidential_reveals (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        issue_id INTEGER NOT NULL,
-        admin_id TEXT NOT NULL,
-        reason TEXT NOT NULL,
-        created_at REAL NOT NULL,
-        FOREIGN KEY(issue_id) REFERENCES issues(id) ON DELETE CASCADE
-    )""")
-
+def drop_everything():
+    conn = get_db()
+    conn.execute("PRAGMA foreign_keys = OFF;")
+    for v in VIEWS:
+        conn.execute(f"DROP VIEW IF EXISTS {v}")
+    for t in TABLES_IN_DROP_ORDER:
+        conn.execute(f"DROP TABLE IF EXISTS {t}")
     conn.commit()
     conn.close()
 
 
 def seed_data(reset=False):
+    if reset:
+        drop_everything()
     init_db()
     conn = get_db()
     c = conn.cursor()
-
-    if reset:
-        c.execute("DELETE FROM confidential_reveals;")
-        c.execute("DELETE FROM flags;")
-        c.execute("DELETE FROM audit_log;")
-        c.execute("DELETE FROM notes;")
-        c.execute("DELETE FROM trust_ledger;")
-        c.execute("DELETE FROM votes;")
-        c.execute("DELETE FROM memberships;")
-        c.execute("DELETE FROM reports;")
-        c.execute("DELETE FROM issues;")
-        c.execute("DELETE FROM places;")
-        c.execute("DELETE FROM users;")
-
-    # Check if users already seeded
     existing = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
     now = time.time()
-
     if existing == 0:
         users = [
+            ("system", "ReportFix System", "system", None, 50.0, 0),
             ("s1", "Ali (Student, 50)", "student", None, 50.0, 0),
             ("s2", "Bilal (Student, 50)", "student", None, 50.0, 0),
             ("s3", "Zainab (High Trust, 85)", "student", None, 85.0, 0),
@@ -239,7 +157,7 @@ def seed_data(reset=False):
     conn.close()
 
 
+
 if __name__ == "__main__":
-    init_db()
     seed_data(reset=True)
     print("Database initialized and seeded successfully.")

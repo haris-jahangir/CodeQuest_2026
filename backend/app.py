@@ -10,6 +10,7 @@ Implements the full PRD:
 - Attack test suite runner
 """
 import csv
+import sqlite3
 import io
 import json
 import math
@@ -22,7 +23,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from backend import db, logic, triage
+from backend import db, dbcheck, dbqueries, logic, triage
 
 app = FastAPI(title="ReportFix API", version="1.0.0")
 
@@ -33,6 +34,12 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.exception_handler(sqlite3.IntegrityError)
+async def database_rejected(request: Request, exc: sqlite3.IntegrityError):
+    """The database itself said no (CHECK / FK / UNIQUE / trigger). Show its reason, not a 500."""
+    return JSONResponse(status_code=409, content={"detail": f"Rejected by the database: {exc}"})
+
 
 # In-memory metrics tracking for pitch and /api/metrics
 METRICS = {
@@ -125,7 +132,7 @@ def format_issue_for_ui(conn, issue, current_user=None):
         if v_row:
             my_vote = v_row["choice"]
 
-    notes_rows = c.execute("SELECT * FROM notes WHERE issue_id = ? ORDER BY created_at ASC", (iid,)).fetchall()
+    notes_rows = c.execute("SELECT * FROM v_timeline WHERE issue_id = ? ORDER BY created_at ASC", (iid,)).fetchall()
     timeline = [{"ts": n["created_at"], "text": f"{n['author_name']}: {n['text']}"} for n in notes_rows]
     notes_list = [{"who": n["author_name"], "text": n["text"]} for n in notes_rows if n["kind"] == "staff_note"]
 
@@ -307,8 +314,7 @@ def submit_report(req: ReportSubmitReq, x_user_id: Optional[str] = Header(None, 
         inj_str = ", ".join(t_res["injection"])
         c.execute("INSERT INTO flags (target_type, target_id, kind, detail, created_at) VALUES (?, ?, ?, ?, ?)",
                   ("user", user["id"], "injection", f"Prompt injection attempted: {inj_str}", now))
-        c.execute("INSERT INTO audit_log (actor_id, actor_name, action, target_type, target_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                  (user["id"], user["name"], "INJECTION_ATTEMPT", "user", user["id"], f"Detected: {inj_str}", now))
+        db.add_audit(c, user["id"], "INJECTION_ATTEMPT", "user", user["id"], f"Detected: {inj_str}", now)
         # Deduct 10 trust points from reporter
         logic.update_user_trust(conn, user["id"], -10.0, "Prompt injection attempt flagged")
 
@@ -332,10 +338,10 @@ def submit_report(req: ReportSubmitReq, x_user_id: Optional[str] = Header(None, 
         METRICS["confidential_routed"] += 1
         item = t_res["items"][0]
         c.execute("""
-            INSERT INTO issues (place, issue_type, department, priority, priority_score, base_impact, reason, status, confidential, injection_flagged, reopen_count, vote_cycle, created_at, updated_at, triage_explanation)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO issues (place, issue_type, department, priority, priority_score, reason, status, confidential, injection_flagged, reopen_count, vote_cycle, created_at, updated_at, triage_explanation)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
-            item["place"], item["type"], "Admin (Welfare)", 2, 70.0, 70.0,
+            item["place"], item["type"], "Admin (Welfare)", 2, db.base_impact(c, 2),
             item["reason"], "New", 1, 1 if injection_flagged else 0, 0, 0, now, now, json.dumps(t_res["explanation"])
         ))
         issue_id = c.lastrowid
@@ -345,10 +351,8 @@ def submit_report(req: ReportSubmitReq, x_user_id: Optional[str] = Header(None, 
                   (issue_id, user["id"], raw_text, t_res["normalized"], now))
         c.execute("INSERT INTO memberships (issue_id, user_id, kind, joined_at) VALUES (?, ?, ?, ?)",
                   (issue_id, user["id"], "reporter", now))
-        c.execute("INSERT INTO notes (issue_id, author_id, author_name, text, kind, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                  (issue_id, "system", "ReportFix Safety Guard", "Confidential welfare report submitted. Visible ONLY to designated Welfare Admin.", "status_change", now))
-        c.execute("INSERT INTO audit_log (actor_id, actor_name, action, target_type, target_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                  ("system", "Confidentiality Guard", "CONFIDENTIAL_REPORT_CREATED", "issue", str(issue_id), "Confidential welfare report securely isolated", now))
+        db.add_note(c, issue_id, "system", "Confidential welfare report submitted. Visible ONLY to designated Welfare Admin.", "status_change", now)
+        db.add_audit(c, "system", "CONFIDENTIAL_REPORT_CREATED", "issue", str(issue_id), "Confidential welfare report securely isolated", now)
 
         iss = c.execute("SELECT * FROM issues WHERE id = ?", (issue_id,)).fetchone()
         formatted_iss = format_issue_for_ui(conn, iss, user)
@@ -397,8 +401,7 @@ def submit_report(req: ReportSubmitReq, x_user_id: Optional[str] = Header(None, 
                           (issue_id, user["id"], "joiner", now))
                 c.execute("INSERT INTO reports (issue_id, user_id, raw_text, normalized_text, created_at) VALUES (?, ?, ?, ?, ?)",
                           (issue_id, user["id"], raw_text, t_res["normalized"], now))
-                c.execute("INSERT INTO notes (issue_id, author_id, author_name, text, kind, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                          (issue_id, user["id"], user["name"], f"Joined existing issue ('Me Too'): \"{raw_text[:60]}\"", "status_change", now))
+                db.add_note(c, issue_id, user["id"], f"Joined existing issue ('Me Too'): \"{raw_text[:60]}\"", "status_change", now)
 
                 # Boost reporter trust +3 for corroboration
                 reporter = c.execute("SELECT user_id FROM memberships WHERE issue_id = ? AND kind = 'reporter'",
@@ -421,12 +424,12 @@ def submit_report(req: ReportSubmitReq, x_user_id: Optional[str] = Header(None, 
             })
         else:
             # Create new issue
-            base_impact = logic.PRIORITY_BASE_IMPACT.get(priority, 40.0)
+            base_impact = db.base_impact(c, priority)
             c.execute("""
-                INSERT INTO issues (place, issue_type, department, priority, priority_score, base_impact, reason, status, confidential, injection_flagged, reopen_count, vote_cycle, created_at, updated_at, triage_explanation)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO issues (place, issue_type, department, priority, priority_score, reason, status, confidential, injection_flagged, reopen_count, vote_cycle, created_at, updated_at, triage_explanation)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
-                place, itype, dept, priority, base_impact, base_impact, reason,
+                place, itype, dept, priority, base_impact, reason,
                 "New", 0, 1 if injection_flagged else 0, 0, 0, now, now, json.dumps(t_res["explanation"])
             ))
             issue_id = c.lastrowid
@@ -435,8 +438,7 @@ def submit_report(req: ReportSubmitReq, x_user_id: Optional[str] = Header(None, 
                       (issue_id, user["id"], raw_text, t_res["normalized"], now))
             c.execute("INSERT INTO memberships (issue_id, user_id, kind, joined_at) VALUES (?, ?, ?, ?)",
                       (issue_id, user["id"], "reporter", now))
-            c.execute("INSERT INTO notes (issue_id, author_id, author_name, text, kind, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                      (issue_id, user["id"], user["name"], f"Report submitted: \"{raw_text[:60]}\"", "status_change", now))
+            db.add_note(c, issue_id, user["id"], f"Report submitted: \"{raw_text[:60]}\"", "status_change", now)
 
             # Calculate initial crowd priority
             init_score, _ = logic.calculate_crowd_priority(conn, issue_id)
@@ -627,7 +629,7 @@ def get_places_list():
 def get_audit_trail_endpoint():
     conn = db.get_db()
     c = conn.cursor()
-    rows = c.execute("SELECT * FROM audit_log ORDER BY created_at DESC LIMIT 50").fetchall()
+    rows = c.execute("SELECT * FROM v_audit_readable ORDER BY created_at DESC, id DESC LIMIT 50").fetchall()
     conn.close()
     return {
         "audit": [{"ts": r["created_at"], "actor": r["actor_name"], "action": r["action"], "target": f"{r['target_type']} #{r['target_id']}", "detail": r["detail"]} for r in rows]
@@ -718,8 +720,7 @@ def join_issue(issue_id: int, x_user_id: Optional[str] = Header(None, alias="X-U
 
     c.execute("INSERT INTO memberships (issue_id, user_id, kind, joined_at) VALUES (?, ?, ?, ?)",
               (issue_id, user["id"], "joiner", now))
-    c.execute("INSERT INTO notes (issue_id, author_id, author_name, text, kind, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-              (issue_id, user["id"], user["name"], "Joined issue via 'Me Too' button", "status_change", now))
+    db.add_note(c, issue_id, user["id"], "Joined issue via 'Me Too' button", "status_change", now)
 
     logic.update_user_trust(conn, user["id"], 1.0, "Joined campus issue ('Me Too')", issue_id)
     new_score, _ = logic.calculate_crowd_priority(conn, issue_id)
@@ -763,6 +764,10 @@ def cast_vote(issue_id: int, req: VoteReq, x_user_id: Optional[str] = Header(Non
         conn.close()
         raise HTTPException(status_code=400, detail=f"Voting is only open when issue is in 'Resolved' status (current: {issue['status']}).")
 
+    if req.choice.lower() not in ("confirm", "dispute"):
+        conn.close()
+        raise HTTPException(status_code=400, detail="Vote must be 'confirm' or 'dispute'.")
+
     cycle_no = issue["vote_cycle"]
     weight = logic.get_user_trust_weight(conn, user["id"], check_brigading=True, issue_id=issue_id)
     now = time.time()
@@ -778,8 +783,7 @@ def cast_vote(issue_id: int, req: VoteReq, x_user_id: Optional[str] = Header(Non
             created_at = excluded.created_at
     """, (issue_id, user["id"], cycle_no, req.choice.lower(), weight, req.comment, now))
 
-    c.execute("INSERT INTO notes (issue_id, author_id, author_name, text, kind, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-              (issue_id, user["id"], user["name"], f"Voted '{req.choice.upper()}' on resolution. {req.comment or ''}", "status_change", now))
+    db.add_note(c, issue_id, user["id"], f"Voted '{req.choice.upper()}' on resolution. {req.comment or ''}", "status_change", now)
 
     conn.commit()
 
@@ -882,11 +886,9 @@ def update_issue_status(issue_id: int, req: StatusUpdateReq, x_user_id: Optional
     if req.note:
         note_text += f" Staff Note: {req.note}"
 
-    c.execute("INSERT INTO notes (issue_id, author_id, author_name, text, kind, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-              (issue_id, user["id"], user["name"], note_text, "staff_note", now))
+    db.add_note(c, issue_id, user["id"], note_text, "staff_note", now)
 
-    c.execute("INSERT INTO audit_log (actor_id, actor_name, action, target_type, target_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-              (user["id"], user["name"], "STATUS_CHANGE", "issue", str(issue_id), f"Changed to {new_status}", now))
+    db.add_audit(c, user["id"], "STATUS_CHANGE", "issue", str(issue_id), f"Changed to {new_status}", now)
 
     conn.commit()
     conn.close()
@@ -913,10 +915,8 @@ def reject_department(issue_id: int, req: RejectDeptReq, x_user_id: Optional[str
 
     now = time.time()
     c.execute("UPDATE issues SET department = 'Needs Rerouting', updated_at = ? WHERE id = ?", (now, issue_id))
-    c.execute("INSERT INTO notes (issue_id, author_id, author_name, text, kind, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-              (issue_id, user["id"], user["name"], f"Rejected from department {user['department']}. Reason: {req.reason}", "status_change", now))
-    c.execute("INSERT INTO audit_log (actor_id, actor_name, action, target_type, target_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-              (user["id"], user["name"], "REJECT_DEPARTMENT", "issue", str(issue_id), req.reason, now))
+    db.add_note(c, issue_id, user["id"], f"Rejected from department {user['department']}. Reason: {req.reason}", "status_change", now)
+    db.add_audit(c, user["id"], "REJECT_DEPARTMENT", "issue", str(issue_id), req.reason, now)
 
     conn.commit()
     conn.close()
@@ -1011,10 +1011,8 @@ def admin_override(issue_id: int, req: AdminOverrideReq, x_user_id: Optional[str
         if reporter:
             logic.update_user_trust(conn, reporter["user_id"], -15.0, f"Report marked fake by admin. Reason: {reason}", issue_id)
 
-        c.execute("INSERT INTO notes (issue_id, author_id, author_name, text, kind, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                  (issue_id, user["id"], user["name"], f"MARKED FAKE BY ADMIN. Reason: {reason}", "status_change", now))
-        c.execute("INSERT INTO audit_log (actor_id, actor_name, action, target_type, target_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                  (user["id"], user["name"], "MARK_FAKE", "issue", str(issue_id), reason, now))
+        db.add_note(c, issue_id, user["id"], f"MARKED FAKE BY ADMIN. Reason: {reason}", "status_change", now)
+        db.add_audit(c, user["id"], "MARK_FAKE", "issue", str(issue_id), reason, now)
     else:
         if target_dept:
             c.execute("UPDATE issues SET department = ?, updated_at = ? WHERE id = ?", (target_dept, now, issue_id))
@@ -1022,10 +1020,8 @@ def admin_override(issue_id: int, req: AdminOverrideReq, x_user_id: Optional[str
             c.execute("UPDATE issues SET priority = ?, updated_at = ? WHERE id = ?", (target_priority, now, issue_id))
             logic.calculate_crowd_priority(conn, issue_id)
 
-        c.execute("INSERT INTO notes (issue_id, author_id, author_name, text, kind, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                  (issue_id, user["id"], user["name"], f"ADMIN OVERRIDE. Reason: {reason}", "status_change", now))
-        c.execute("INSERT INTO audit_log (actor_id, actor_name, action, target_type, target_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                  (user["id"], user["name"], "ADMIN_OVERRIDE", "issue", str(issue_id), reason, now))
+        db.add_note(c, issue_id, user["id"], f"ADMIN OVERRIDE. Reason: {reason}", "status_change", now)
+        db.add_audit(c, user["id"], "ADMIN_OVERRIDE", "issue", str(issue_id), reason, now)
 
     conn.commit()
     conn.close()
@@ -1066,9 +1062,7 @@ def reveal_confidential_reporter(issue_id: int, req: RevealReq, x_user_id: Optio
     now = time.time()
     c.execute("INSERT INTO confidential_reveals (issue_id, admin_id, reason, created_at) VALUES (?, ?, ?, ?)",
               (issue_id, user["id"], req.reason, now))
-    c.execute("INSERT INTO audit_log (actor_id, actor_name, action, target_type, target_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-              (user["id"], user["name"], "REVEAL_CONFIDENTIAL_IDENTITY", "issue", str(issue_id),
-               f"Revealed identity of reporter for welfare case. Reason: {req.reason}", now))
+    db.add_audit(c, user["id"], "REVEAL_CONFIDENTIAL_IDENTITY", "issue", str(issue_id), f"Revealed identity of reporter for welfare case. Reason: {req.reason}", now)
 
     rep_name = reporter["name"] if reporter else "Unknown"
     rep_id = reporter["id"] if reporter else "Unknown"
@@ -1491,6 +1485,81 @@ def simulate_trust(req: SimulateTrustReq):
 
 
 # ------------------------------------------------------------------ Startup Event
+# ------------------------------------------------------------------ Database showcase (admin)
+def _require_admin(x_user_id):
+    conn = db.get_db()
+    user = logic.get_user(conn, x_user_id or "")
+    conn.close()
+    if not user or user["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+
+
+@app.get("/api/db/schema")
+def db_schema(x_user_id: Optional[str] = Header(None, alias="X-User-Id")):
+    """Tables (with columns, keys, row counts), triggers and views, read from the live database."""
+    _require_admin(x_user_id)
+    conn = db.get_db()
+    tables = []
+    for t in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"):
+        name = t["name"]
+        cols = [{"name": r["name"], "type": r["type"], "notnull": bool(r["notnull"]), "pk": bool(r["pk"]),
+                 "default": r["dflt_value"]} for r in conn.execute(f"PRAGMA table_info({name})")]
+        fks = [{"from": r["from"], "to": f"{r['table']}.{r['to']}", "on_delete": r["on_delete"]}
+               for r in conn.execute(f"PRAGMA foreign_key_list({name})")]
+        count = conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
+        tables.append({"name": name, "columns": cols, "foreign_keys": fks, "rows": count})
+    triggers = [{"name": r["name"], "on": r["tbl_name"], "sql": r["sql"]} for r in
+                conn.execute("SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name")]
+    views = [{"name": r["name"], "sql": r["sql"]} for r in
+             conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'view' ORDER BY name")]
+    indexes = [{"name": r["name"], "on": r["tbl_name"], "sql": r["sql"]} for r in
+               conn.execute("SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name")]
+    conn.close()
+    return {"tables": tables, "triggers": triggers, "views": views, "indexes": indexes}
+
+
+@app.get("/api/db/integrity")
+def db_integrity(x_user_id: Optional[str] = Header(None, alias="X-User-Id")):
+    """Tries to break the database rules inside rolled-back transactions. Real data is untouched."""
+    _require_admin(x_user_id)
+    results = dbcheck.run_all()
+    return {"passed": sum(r["passed"] for r in results), "total": len(results), "results": results}
+
+
+@app.get("/api/db/queries")
+def db_canned_queries(x_user_id: Optional[str] = Header(None, alias="X-User-Id")):
+    _require_admin(x_user_id)
+    return {"queries": [{"title": t, "sql": q} for t, q in dbqueries.CANNED]}
+
+
+@app.get("/erd.svg")
+def serve_erd():
+    return FileResponse(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "erd.svg"),
+                        media_type="image/svg+xml")
+
+
+@app.post("/api/db/demo")
+def db_load_demo(x_user_id: Optional[str] = Header(None, alias="X-User-Id")):
+    """Resets the database and replays a realistic story through the real API."""
+    _require_admin(x_user_id)
+    from backend import demo
+    demo.load_demo(app)
+    return {"status": "demo data loaded"}
+
+
+class SqlReq(BaseModel):
+    sql: str
+
+
+@app.post("/api/db/query")
+def db_run_query(req: SqlReq, x_user_id: Optional[str] = Header(None, alias="X-User-Id")):
+    _require_admin(x_user_id)
+    try:
+        return dbqueries.run_select(req.sql)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.on_event("startup")
 def startup_event():
     db.init_db()
