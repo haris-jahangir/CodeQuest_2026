@@ -15,6 +15,7 @@ import json
 import math
 import os
 import time
+import uuid
 from typing import Optional, List
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -62,6 +63,9 @@ def get_current_user(x_user_id: Optional[str] = Header(None, alias="X-User-Id"))
 
 
 # ------------------------------------------------------------------ Static / Frontend
+# Browsers must always fetch the current page and script together, or a cached
+# old app.js can run against a new index.html.
+NO_CACHE = {"Cache-Control": "no-cache, no-store, must-revalidate"}
 FRONTEND_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "frontend")
 
 
@@ -69,7 +73,7 @@ FRONTEND_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__fi
 def serve_index():
     index_path = os.path.join(FRONTEND_DIR, "index.html")
     if os.path.exists(index_path):
-        return FileResponse(index_path)
+        return FileResponse(index_path, headers=NO_CACHE)
     return {"message": "ReportFix backend running. Frontend index.html not yet placed."}
 
 
@@ -77,7 +81,7 @@ def serve_index():
 def serve_app_js():
     js_path = os.path.join(FRONTEND_DIR, "app.js")
     if os.path.exists(js_path):
-        return FileResponse(js_path, media_type="application/javascript")
+        return FileResponse(js_path, media_type="application/javascript", headers=NO_CACHE)
     raise HTTPException(status_code=404, detail="app.js not found")
 
 
@@ -163,8 +167,14 @@ def format_issue_for_ui(conn, issue, current_user=None):
         "vote": {
             "confirms": round(confirms_sum, 1),
             "disputes": round(disputes_sum, 1),
+            "confirm_count": sum(1 for v in votes if v["choice"] == "confirm"),
+            "dispute_count": sum(1 for v in votes if v["choice"] == "dispute"),
             "affected": len(members),
+            # more disputers needed before it reopens (0 = enough people; the weighted majority still decides)
+            "disputes_needed": max(0, (min(2, len(members)) if members else 1) - sum(1 for v in votes if v["choice"] == "dispute")),
         },
+        # what students said when they disputed the last fix (no names: staff must not see who reported)
+        "disputes": [v["comment"] for v in votes if v["choice"] == "dispute" and (v["comment"] or "").strip()],
         "timeline": timeline,
         "notes": notes_list,
         "reports": reports_list,
@@ -216,18 +226,40 @@ def switch_user(req: SwitchUserReq):
     return {"status": "switched", "user": user}
 
 
+class NewUserReq(BaseModel):
+    name: Optional[str] = None
+    role: Optional[str] = "student"
+    dept: Optional[str] = None
+
+
+NEW_USER_DEPTS = ["EE", "CSE", "IS", "Library", "Cafeteria", "Labs"]
+
+
 @app.post("/api/judge/new-student")
-def create_new_student():
+def create_new_student(req: Optional[NewUserReq] = None):
+    """Create a demo user. With no body, makes an auto-named student (original behaviour)."""
+    req = req or NewUserReq()
+    role = (req.role or "student").strip().lower()
+    if role not in ("student", "staff", "admin"):
+        raise HTTPException(status_code=400, detail="Role must be student, staff or admin")
+    dept = (req.dept or "").strip() or None
+    if role == "staff" and dept not in NEW_USER_DEPTS:
+        raise HTTPException(status_code=400, detail="Pick a department for staff")
+    if role != "staff":
+        dept = None
+
     conn = db.get_db()
     c = conn.cursor()
     now = time.time()
     random_suffix = int(now * 1000) % 10000
-    uid = f"student_new_{random_suffix}"
-    name = f"Student-{random_suffix} (New)"
+    uid = f"{role}_new_{random_suffix}_{uuid.uuid4().hex[:4]}"
+    name = (req.name or "").strip()[:60] or f"Student-{random_suffix}"
+    is_new = 1 if role == "student" else 0
     c.execute("INSERT INTO users VALUES (?, ?, ?, ?, ?, ?, ?)",
-              (uid, name, "student", None, 50.0, 1, now))
-    c.execute("INSERT INTO trust_ledger (user_id, delta, reason, issue_id, created_at) VALUES (?, ?, ?, ?, ?)",
-              (uid, 0.0, "New account baseline trust", None, now))
+              (uid, name, role, dept, 50.0, is_new, now))
+    if role == "student":
+        c.execute("INSERT INTO trust_ledger (user_id, delta, reason, issue_id, created_at) VALUES (?, ?, ?, ?, ?)",
+                  (uid, 0.0, "New account baseline trust", None, now))
     conn.commit()
     user = logic.get_user(conn, uid)
     conn.close()
@@ -580,9 +612,9 @@ def get_staff_queue_endpoint(x_user_id: Optional[str] = Header(None, alias="X-Us
     dept = user.get("department")
     c = conn.cursor()
     if dept:
-        rows = c.execute("SELECT * FROM issues WHERE department = ? AND confidential = 0 AND status NOT IN ('Closed') ORDER BY priority_score DESC, updated_at DESC", (dept,)).fetchall()
+        rows = c.execute("SELECT * FROM issues WHERE department = ? AND confidential = 0 AND status NOT IN ('Closed') ORDER BY (status = 'Reopened') DESC, priority_score DESC, updated_at DESC", (dept,)).fetchall()
     else:
-        rows = c.execute("SELECT * FROM issues WHERE confidential = 0 AND status NOT IN ('Closed') ORDER BY priority_score DESC, updated_at DESC").fetchall()
+        rows = c.execute("SELECT * FROM issues WHERE confidential = 0 AND status NOT IN ('Closed') ORDER BY (status = 'Reopened') DESC, priority_score DESC, updated_at DESC").fetchall()
     formatted = [format_issue_for_ui(conn, r, user) for r in rows]
     conn.close()
     return {"issues": formatted}
@@ -866,6 +898,11 @@ def update_issue_status(issue_id: int, req: StatusUpdateReq, x_user_id: Optional
         raise HTTPException(status_code=404, detail="Issue not found")
 
     new_status = req.status
+    disputed = c.execute("SELECT 1 FROM votes WHERE issue_id = ? AND cycle_no = ? AND choice = 'dispute'",
+                         (issue_id, issue["vote_cycle"])).fetchone()
+    if new_status == "Resolved" and issue["reopen_count"] and disputed and not (req.note or "").strip():
+        conn.close()
+        raise HTTPException(status_code=400, detail="Students said it wasn't fixed. Add a note saying what you changed.")
     now = time.time()
     vote_cycle = issue["vote_cycle"]
     resolved_at = issue["resolved_at"]
@@ -1001,6 +1038,9 @@ def admin_override(issue_id: int, req: AdminOverrideReq, x_user_id: Optional[str
     is_fake = req.mark_fake or req.fake
     target_priority = req.priority
     reason = req.reason or "Admin override"
+    if target_priority and int(target_priority) > 1 and str(issue["issue_type"]).startswith("hazard_") and not is_fake:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Safety hazards always stay P1")
 
     now = time.time()
     if is_fake:
@@ -1098,7 +1138,7 @@ def close_vote_now(issue_id: int, x_user_id: Optional[str] = Header(None, alias=
     conn.commit()
     conn.close()
     if not success:
-        raise HTTPException(status_code=400, detail="Issue cannot be closed (must be Resolved or Reopened)")
+        raise HTTPException(status_code=400, detail="Only resolved issues can be closed. Reopened ones go back to staff.")
     return {"status": "closed", "message": "Voting concluded and issue marked CLOSED."}
 
 
@@ -1266,6 +1306,22 @@ def list_attack_scenarios():
 
 @app.post("/api/attack-test/run")
 def run_attack_test(scenario_id: Optional[int] = None):
+    """Runs the attack scenarios, then puts the database back exactly as it was."""
+    import sqlite3
+    snapshot = sqlite3.connect(":memory:")
+    live = db.get_db()
+    live.backup(snapshot)
+    live.close()
+    try:
+        return _run_attack_suite(scenario_id)
+    finally:
+        live = db.get_db()
+        snapshot.backup(live)
+        live.close()
+        snapshot.close()
+
+
+def _run_attack_suite(scenario_id: Optional[int] = None):
     """Runs one or all attack test scenarios and verifies actual vs expected."""
     conn = db.get_db()
     c = conn.cursor()

@@ -16,6 +16,12 @@ python run.py
 ```
 Open **[http://127.0.0.1:8000](http://127.0.0.1:8000)** in any modern browser.
 
+### Demo data
+```powershell
+py seed_demo.py
+```
+Backs up `reportfix.db`, then fills it with two weeks of made-up campus activity (about 35 students, 100 issues, staff updates and votes).
+
 ---
 
 ## ⚡ Key Verification Scripts

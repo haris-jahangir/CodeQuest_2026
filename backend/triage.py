@@ -16,7 +16,7 @@ DEPARTMENTS = ["EE", "CSE", "IS", "Library", "Cafeteria", "Labs"]
 # canonical place -> owning department (edit here to change the campus model)
 PLACES = {
     "Lab 1": "Labs", "Lab 2": "Labs", "Lab 3": "Labs", "Lab 4": "Labs", "Lab 5": "Labs",
-    "CSE Block": "CSE", "EE Block": "EE", "IS Block": "IS",
+    "CSE": "CSE", "EE": "EE", "IS": "IS",
     "Library": "Library", "Cafeteria": "Cafeteria",
     "Admin Block": "IS", "Main Gate": "EE", "Hostel": "EE",
 }
@@ -271,11 +271,11 @@ def detect_place(s):
     elif any(tok_eq(t, "hostel") or t in ("hostal", "hostle") for t in toks):
         known = "Hostel"
     elif re.search(r"\bcse\s+(block|department|dept|building|office)\b", s):
-        known = "CSE Block"
+        known = "CSE"
     elif re.search(r"\bee\s+(block|department|dept|building|office)\b", s):
-        known = "EE Block"
+        known = "EE"
     elif re.search(r"\bisdept\s+(block|department|dept|building|office)\b", s):
-        known = "IS Block"
+        known = "IS"
     elif "admin" in toks:
         known = "Admin Block"
     elif "gate" in toks:

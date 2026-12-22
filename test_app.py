@@ -6,6 +6,9 @@ import os
 import json
 import unittest
 
+# Use a throwaway database so tests never wipe the live reportfix.db
+import tempfile
+os.environ.setdefault("REPORTFIX_DB", os.path.join(tempfile.gettempdir(), "reportfix_test_%d.db" % os.getpid()))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from fastapi.testclient import TestClient

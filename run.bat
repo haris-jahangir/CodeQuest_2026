@@ -1,4 +1,4 @@
 @echo off
 echo Starting ReportFix App...
-python run.py
+where py >nul 2>nul && (py run.py) || (python run.py)
 pause

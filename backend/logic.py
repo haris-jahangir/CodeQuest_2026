@@ -268,7 +268,9 @@ def close_issue_vote(conn, issue_id, admin_id="system"):
     """Closes voting and marks issue Closed, rewarding or penalizing voters."""
     c = conn.cursor()
     issue = c.execute("SELECT * FROM issues WHERE id = ?", (issue_id,)).fetchone()
-    if not issue or issue["status"] not in ("Resolved", "Reopened"):
+    # Only a resolved issue can be closed. A reopened one goes back to staff;
+    # closing it here would throw away the students' upheld dispute.
+    if not issue or issue["status"] != "Resolved":
         return False
 
     cycle_no = issue["vote_cycle"]

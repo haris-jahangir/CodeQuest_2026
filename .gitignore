@@ -12,3 +12,4 @@ reportfix.db-shm
 *.log
 .vscode/
 .idea/
+reportfix.backup-*.db

@@ -15,6 +15,10 @@ import json
 import os
 import sys
 
+# Use a throwaway database so the load test never wipes the live reportfix.db
+import tempfile
+os.environ.setdefault("REPORTFIX_DB", os.path.join(tempfile.gettempdir(), "reportfix_test_%d.db" % os.getpid()))
+
 # Ensure backend can be imported
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 

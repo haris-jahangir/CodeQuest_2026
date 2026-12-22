@@ -6,7 +6,8 @@ import sqlite3
 import time
 import json
 
-DB_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "reportfix.db")
+# REPORTFIX_DB lets tests and load tests use a throwaway database instead of the live one.
+DB_PATH = os.environ.get("REPORTFIX_DB") or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "reportfix.db")
 
 
 def get_db():
@@ -186,11 +187,6 @@ def seed_data(reset=False):
 
     if existing == 0:
         users = [
-            ("s1", "Ali (Student, 50)", "student", None, 50.0, 0),
-            ("s2", "Bilal (Student, 50)", "student", None, 50.0, 0),
-            ("s3", "Zainab (High Trust, 85)", "student", None, 85.0, 0),
-            ("s4", "Hamza (Low Trust, 25)", "student", None, 25.0, 0),
-            ("s5", "Sara (New, 50)", "student", None, 50.0, 1),
             ("student_ali", "Ali Khan (Student)", "student", None, 50.0, 0),
             ("student_bilal", "Bilal Ahmed (Student)", "student", None, 50.0, 0),
             ("student_zainab", "Zainab Fatima (High Trust)", "student", None, 85.0, 0),
@@ -203,7 +199,6 @@ def seed_data(reset=False):
             ("staff_cafe", "Chef Rasheed (Cafeteria Staff)", "staff", "Cafeteria", 75.0, 0),
             ("staff_labs", "Tariq Sahab (Labs Staff)", "staff", "Labs", 75.0, 0),
             ("admin_user", "Campus Administrator", "admin", None, 99.0, 0),
-            ("admin", "Campus Administrator", "admin", None, 99.0, 0),
         ]
         for uid, name, role, dept, trust, is_new in users:
             c.execute("INSERT INTO users VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -222,9 +217,9 @@ def seed_data(reset=False):
             ("Lab 3", "Lab 3", "Labs"),
             ("Lab 4", "Lab 4", "Labs"),
             ("Lab 5", "Lab 5", "Labs"),
-            ("CSE Block", "CSE Block", "CSE"),
-            ("EE Block", "EE Block", "EE"),
-            ("IS Block", "IS Block", "IS"),
+            ("CSE", "CSE", "CSE"),
+            ("EE", "EE", "EE"),
+            ("IS", "IS", "IS"),
             ("Library", "Library", "Library"),
             ("Cafeteria", "Cafeteria", "Cafeteria"),
             ("Admin Block", "Admin Block", "IS"),
