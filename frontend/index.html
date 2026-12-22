@@ -28,7 +28,6 @@ body { font-family: var(--font); font-size: 14px; line-height: 1.5; background: 
 button, input, select, textarea { font: inherit; color: inherit; }
 .ic { flex: none; display: block; }
 
-/* ---------- shell ---------- */
 .app { display: grid; grid-template-columns: 248px 1fr; min-height: 100vh; transition: grid-template-columns .2s ease; }
 .side { background: var(--side); color: var(--side-text); display: flex; flex-direction: column; position: sticky; top: 0; height: 100vh; padding: 18px 14px; }
 .brand { display: flex; align-items: center; gap: 10px; padding: 4px 8px 22px; color: #fff; }
@@ -56,7 +55,6 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .top .spacer { flex: 1; }
 main { padding: 26px 32px 60px; max-width: 1180px; width: 100%; margin: 0 auto; }
 .top .menu-btn { display: none; padding: 7px; margin-left: -8px; }
-/* Desktop: the sidebar is a slim icon rail that slides open over the page on hover. */
 @media (min-width: 861px) {
   .app { grid-template-columns: 68px 1fr; }
   .side { width: 68px; padding: 18px 10px; overflow: hidden; z-index: 30; transition: width .18s ease, box-shadow .18s ease; }
@@ -73,7 +71,6 @@ main { padding: 26px 32px 60px; max-width: 1180px; width: 100%; margin: 0 auto; 
 
 [hidden] { display: none !important; }
 
-/* ---------- primitives ---------- */
 .btn { display: inline-flex; align-items: center; gap: 7px; padding: 8px 14px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: var(--surface); cursor: pointer; font-weight: 500; font-size: 13.5px; transition: background .12s, border-color .12s, box-shadow .12s, transform .05s; white-space: nowrap; box-shadow: var(--shadow-sm); }
 .btn:hover { background: var(--surface-2); border-color: #c4c4c4; }
 .btn:active { transform: translateY(1px); }
@@ -129,7 +126,6 @@ textarea { min-height: 120px; resize: vertical; line-height: 1.55; font-size: 15
 
 .avatar { width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; font-weight: 700; font-size: 12px; color: #fff; flex: none; letter-spacing: .02em; }
 
-/* ---------- issue card ---------- */
 .issue { position: relative; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); overflow: hidden; transition: box-shadow .15s, border-color .15s; }
 .issue:hover { box-shadow: 0 2px 6px rgba(0,0,0,.07), 0 8px 24px rgba(0,0,0,.06); }
 .issue::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 4px; background: var(--p4); }
@@ -183,7 +179,6 @@ textarea { min-height: 120px; resize: vertical; line-height: 1.55; font-size: 15
 .issue-actions .row > .input, .issue-actions .row > .select { width: auto; flex: 1; min-width: 160px; }
 .issue-actions .lbl { font-size: 12px; font-weight: 600; color: var(--text-3); min-width: 64px; }
 
-/* ---------- report composer ---------- */
 .composer textarea { border: none; box-shadow: none; padding: 20px 22px 8px; min-height: 140px; border-radius: var(--radius) var(--radius) 0 0; }
 .composer textarea:focus { box-shadow: none; }
 .composer-foot { display: flex; align-items: center; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border); background: var(--surface-2); border-radius: 0 0 var(--radius) var(--radius); flex-wrap: wrap; }
@@ -198,7 +193,6 @@ textarea { min-height: 120px; resize: vertical; line-height: 1.55; font-size: 15
 .steps b { color: var(--text); display: block; font-weight: 600; }
 .preview-item { display: flex; gap: 12px; align-items: center; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: #fff; }
 
-/* ---------- stats / tables ---------- */
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; }
 .stat { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px 18px; box-shadow: var(--shadow); }
 .stat .k { font-size: 12.5px; color: var(--text-3); font-weight: 500; display: flex; align-items: center; gap: 7px; }
@@ -248,7 +242,6 @@ td.num { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--text
 .feature p { margin: 0; font-size: 13px; color: var(--text-2); }
 .feature .ico { width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); }
 
-/* ---------- popover / toast / modal ---------- */
 .pop-backdrop { position: fixed; inset: 0; z-index: 40; }
 .pop { position: fixed; z-index: 41; width: 340px; max-height: min(620px, calc(100vh - 40px)); overflow: auto; background: #fff; border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--shadow-lg); padding: 8px; animation: pop .14s ease-out; }
 @keyframes pop { from { opacity: 0; transform: translateY(6px) scale(.98); } to { opacity: 1; transform: none; } }
@@ -276,7 +269,6 @@ td.num { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--text
 .skeleton { height: 120px; border-radius: var(--radius); background: linear-gradient(90deg, #efefef 25%, #f6f6f6 37%, #efefef 63%); background-size: 400% 100%; animation: sk 1.3s ease infinite; margin-bottom: 12px; }
 @keyframes sk { 0% { background-position: 100% 50%; } 100% { background-position: 0 50%; } }
 
-/* ---------- responsive ---------- */
 @media (max-width: 960px) {
   .grid2 { grid-template-columns: 1fr; }
 }

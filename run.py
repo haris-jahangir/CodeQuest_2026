@@ -1,11 +1,7 @@
-"""ReportFix Server Runner.
-Launches the FastAPI backend and serves the Single-Page Application.
-"""
 import sys
 import os
 import uvicorn
 
-# Ensure project root is in sys.path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from backend import db
@@ -16,7 +12,6 @@ if __name__ == "__main__":
     print("Code Quest 2026 | AI Module")
     print("=" * 60)
     
-    # Initialize DB
     db.init_db()
     db.seed_data(reset=False)
     

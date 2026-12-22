@@ -1,14 +1,3 @@
-"""Fill ReportFix with dummy campus data for demos.
-
-Everything goes through the app's own API (triage, grouping, voting, trust),
-on a simulated clock covering the last two weeks, so the data behaves like
-real use. The data itself is made up.
-
-    py seed_demo.py            # back up reportfix.db, wipe it, load demo data
-    py seed_demo.py --no-backup
-
-Set REPORTFIX_DB to load into a different database file.
-"""
 import heapq
 import os
 import random
@@ -21,20 +10,18 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 DAYS = 14
 SEED = 2026
 
-# ------------------------------------------------------------------ simulated clock
 _real_time = time.time
 NOW = _real_time()
 CLOCK = [NOW - DAYS * 86400]
-time.time = lambda: CLOCK[0]  # the backend stamps everything with time.time()
+time.time = lambda: CLOCK[0]
 
-from fastapi.testclient import TestClient  # noqa: E402
-from backend import db  # noqa: E402
-from backend.app import app  # noqa: E402
+from fastapi.testclient import TestClient
+from backend import db
+from backend.app import app
 
 client = TestClient(app)
 rng = random.Random(SEED)
 
-# ------------------------------------------------------------------ people
 FIRST = ["Ahmed", "Ayesha", "Usman", "Fatima", "Hassan", "Maryam", "Bilal", "Hira", "Omar", "Iqra", "Saad", "Mahnoor",
          "Hamza", "Areeba", "Talha", "Zoya", "Daniyal", "Noor", "Faizan", "Laiba", "Shahzaib", "Komal", "Waleed", "Sana",
          "Arslan", "Eman", "Haris", "Rida", "Junaid", "Anum"]
@@ -46,15 +33,12 @@ STAFF = {"CSE": "staff_cse", "EE": "staff_ee", "IS": "staff_is", "Library": "sta
          "Cafeteria": "staff_cafe", "Labs": "staff_labs"}
 ADMIN = "admin_user"
 
-# ------------------------------------------------------------------ what people report
-# {place} is filled in per report. Every phrase uses words the triage rules recognise.
 PLACES = {
     "lab": ["Lab 1", "Lab 2", "Lab 3", "Lab 4", "Lab 5"],
     "block": ["CSE block", "EE block", "IS department"],
     "any": ["Lab 1", "Lab 2", "Lab 3", "Lab 4", "Lab 5", "CSE block", "EE block", "IS department", "Library", "Admin Block"],
 }
 PROBLEMS = [
-    # (weight, place pool or fixed places, templates)
     (10, "any", ["{place} mein wifi nahi chal raha", "wifi is down in {place} since morning", "{place} ka internet bohat slow hai",
                  "no internet in {place}, cant submit assignment", "{place} wifi bar bar disconnect ho raha hai"]),
     (8, "any", ["{place} ka AC kharab hai, bohat garmi hai", "AC not cooling in {place}", "{place} mein AC band para hai",
@@ -83,7 +67,6 @@ PROBLEMS = [
     (2, ["Hostel", "Library", "Lab 3"], ["{place} ka darwaza lock nahi hota", "window glass broken in {place}"]),
     (1, ["Hostel", "Library"], ["laptop chori ho gaya {place} se", "my bag was stolen in {place}"]),
     (1, ["Admin Block", "Library"], ["{place} lift stuck between floors", "{place} ki lift kharab hai"]),
-    # safety (always P1)
     (1, ["Library", "Lab 4", "EE block", "Hostel"], ["{place} socket se chingari nikli", "burning smell from wires in {place}",
                                                      "thoda sa dhuan aa raha hai {place} mein"]),
     (1, ["Cafeteria", "Hostel"], ["gas ki smell aa rahi hai {place} mein", "gas leak near {place} kitchen"]),
@@ -101,24 +84,22 @@ VOTE_COMMENTS = {"confirm": ["works now, thanks", "fixed", "yes it's fine now", 
                  "dispute": ["still not working", "same problem again today", "not fixed, they just looked at it", ""]}
 
 
-# ------------------------------------------------------------------ helpers
 def call(method, path, user, body=None):
-    r = client.request(method, path, headers={"X-User-Id": user}, json=body)
-    return r.status_code, (r.json() if r.content else {})
+    response = client.request(method, path, headers={"X-User-Id": user}, json=body)
+    return response.status_code, (response.json() if response.content else {})
 
 
 def pick_problem():
-    weights = [p[0] for p in PROBLEMS]
+    weights = [problem[0] for problem in PROBLEMS]
     _, pool, templates = rng.choices(PROBLEMS, weights=weights)[0]
     places = PLACES[pool] if isinstance(pool, str) else pool
     return rng.choice(templates).format(place=rng.choice(places))
 
 
-def hours(lo, hi):
-    return rng.uniform(lo, hi) * 3600
+def hours(low, high):
+    return rng.uniform(low, high) * 3600
 
 
-# ------------------------------------------------------------------ main
 def main():
     backup = "--no-backup" not in sys.argv
     if backup and os.path.exists(db.DB_PATH):
@@ -132,7 +113,6 @@ def main():
 
     db.seed_data(reset=True)
 
-    # students
     students = ["student_ali", "student_bilal", "student_zainab", "student_hamza", "student_sara"]
     used = set()
     while len(students) < 5 + EXTRA_STUDENTS:
@@ -143,9 +123,8 @@ def main():
         CLOCK[0] += hours(0.1, 2)
         _, res = call("POST", "/api/judge/new-student", ADMIN, {"name": name, "role": "student"})
         students.append(res["user"]["id"])
-    activity = {s: rng.uniform(0.3, 3.0) for s in students}  # some students report a lot more than others
+    activity = {student: rng.uniform(0.3, 3.0) for student in students}
 
-    # events: (time, seq, kind, data)
     events, seq = [], 0
 
     def push(t, kind, data):
@@ -156,11 +135,10 @@ def main():
     start = NOW - (DAYS - 1) * 86400
     n_reports = 170
     for _ in range(n_reports):
-        day = rng.random() ** 0.8 * (DAYS - 1)  # a little busier recently
+        day = rng.random() ** 0.8 * (DAYS - 1)
         t = start + day * 86400
-        # campus hours: 8am - 9pm
-        lt = time.localtime(t)
-        t = t - (lt.tm_hour * 3600 + lt.tm_min * 60) + rng.uniform(8, 21) * 3600
+        local = time.localtime(t)
+        t = t - (local.tm_hour * 3600 + local.tm_min * 60) + rng.uniform(8, 21) * 3600
         push(min(t, NOW - 600), "report", pick_problem())
     for text in CONFIDENTIAL + INJECTIONS + UNKNOWN_PLACE:
         push(start + rng.uniform(1, DAYS - 2) * 86400, "report", text)
@@ -171,32 +149,31 @@ def main():
     while events:
         t, _, kind, data = heapq.heappop(events)
         if t > NOW:
-            break  # anything scheduled in the future simply hasn't happened yet
+            break
         CLOCK[0] = t
 
         if kind == "report":
-            weights = [activity[s] for s in students]
+            weights = [activity[student] for student in students]
             user = rng.choices(students, weights=weights)[0]
             code, res = call("POST", "/api/reports", user, {"text": data, "token": "seed-%d" % seq})
             stats["reports"] += 1
             if res.get("status") == "needs_clarification":
                 stats["clarify"] += 1
                 continue
-            for it in res.get("created_issues", []):
-                iid = it["issue_id"]
+            for item in res.get("created_issues", []):
+                iid = item["issue_id"]
                 members[iid] = {user}
                 stats["issues"] += 1
-                dept = it.get("department")
+                dept = item.get("department")
                 if dept in STAFF and rng.random() < 0.92:
-                    fast = it.get("priority") == 1
+                    fast = item.get("priority") == 1
                     push(t + (hours(0.1, 1) if fast else hours(1, 14)), "ack", (iid, dept))
-            for it in res.get("joined_issues", []):
-                members.setdefault(it["issue_id"], set()).add(user)
+            for item in res.get("joined_issues", []):
+                members.setdefault(item["issue_id"], set()).add(user)
                 stats["joined"] += 1
-            # a few people tap "me too" on the board instead of writing their own report
-            for it in res.get("created_issues", []):
+            for item in res.get("created_issues", []):
                 for _ in range(rng.choice([0, 0, 0, 1, 1, 2, 3])):
-                    push(t + hours(0.5, 30), "join", it["issue_id"])
+                    push(t + hours(0.5, 30), "join", item["issue_id"])
 
         elif kind == "join":
             user = rng.choice(students)
@@ -227,10 +204,10 @@ def main():
                 continue
             stats["resolved"] += 1
             fixed_well = rng.random() < 0.8
-            for u in members.get(iid, ()):
+            for user in members.get(iid, ()):
                 if rng.random() < 0.85:
                     choice = "confirm" if (rng.random() < 0.9 if fixed_well else rng.random() < 0.25) else "dispute"
-                    push(t + hours(0.5, 20), "vote", (iid, u, choice))
+                    push(t + hours(0.5, 20), "vote", (iid, user, choice))
             push(t + hours(24, 40), "close", data)
 
         elif kind == "vote":
@@ -255,7 +232,7 @@ def main():
                     stats["closed"] += 1
 
     time.time = _real_time
-    print("Loaded dummy data:", ", ".join("%s %d" % (k, v) for k, v in stats.items()))
+    print("Loaded dummy data:", ", ".join("%s %d" % (name, count) for name, count in stats.items()))
     print("Students:", len(students))
 
 

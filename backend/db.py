@@ -1,12 +1,8 @@
-"""SQLite Database Manager for ReportFix.
-Supports WAL mode, schema initialization, seeding, and clean resets.
-"""
 import os
 import sqlite3
 import time
 import json
 
-# REPORTFIX_DB lets tests and load tests use a throwaway database instead of the live one.
 DB_PATH = os.environ.get("REPORTFIX_DB") or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "reportfix.db")
 
 
@@ -20,9 +16,9 @@ def get_db():
 
 def init_db():
     conn = get_db()
-    c = conn.cursor()
+    cur = conn.cursor()
 
-    c.execute("""
+    cur.execute("""
     CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -33,14 +29,14 @@ def init_db():
         created_at REAL NOT NULL
     )""")
 
-    c.execute("""
+    cur.execute("""
     CREATE TABLE IF NOT EXISTS places (
         id TEXT PRIMARY KEY,
         canonical_name TEXT NOT NULL,
         owner_dept TEXT NOT NULL
     )""")
 
-    c.execute("""
+    cur.execute("""
     CREATE TABLE IF NOT EXISTS issues (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         place TEXT NOT NULL,
@@ -63,11 +59,11 @@ def init_db():
         recurrence_id INTEGER DEFAULT NULL
     )""")
 
-    c.execute("CREATE INDEX IF NOT EXISTS idx_issues_dept ON issues(department);")
-    c.execute("CREATE INDEX IF NOT EXISTS idx_issues_status ON issues(status);")
-    c.execute("CREATE INDEX IF NOT EXISTS idx_issues_place_type ON issues(place, issue_type, status);")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_issues_dept ON issues(department);")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_issues_status ON issues(status);")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_issues_place_type ON issues(place, issue_type, status);")
 
-    c.execute("""
+    cur.execute("""
     CREATE TABLE IF NOT EXISTS reports (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         issue_id INTEGER NOT NULL,
@@ -78,7 +74,7 @@ def init_db():
         FOREIGN KEY(issue_id) REFERENCES issues(id) ON DELETE CASCADE
     )""")
 
-    c.execute("""
+    cur.execute("""
     CREATE TABLE IF NOT EXISTS memberships (
         issue_id INTEGER NOT NULL,
         user_id TEXT NOT NULL,
@@ -89,7 +85,7 @@ def init_db():
         FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
     )""")
 
-    c.execute("""
+    cur.execute("""
     CREATE TABLE IF NOT EXISTS votes (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         issue_id INTEGER NOT NULL,
@@ -104,7 +100,7 @@ def init_db():
         FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
     )""")
 
-    c.execute("""
+    cur.execute("""
     CREATE TABLE IF NOT EXISTS trust_ledger (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id TEXT NOT NULL,
@@ -115,7 +111,7 @@ def init_db():
         FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
     )""")
 
-    c.execute("""
+    cur.execute("""
     CREATE TABLE IF NOT EXISTS notes (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         issue_id INTEGER NOT NULL,
@@ -127,7 +123,7 @@ def init_db():
         FOREIGN KEY(issue_id) REFERENCES issues(id) ON DELETE CASCADE
     )""")
 
-    c.execute("""
+    cur.execute("""
     CREATE TABLE IF NOT EXISTS audit_log (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         actor_id TEXT NOT NULL,
@@ -139,7 +135,7 @@ def init_db():
         created_at REAL NOT NULL
     )""")
 
-    c.execute("""
+    cur.execute("""
     CREATE TABLE IF NOT EXISTS flags (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         target_type TEXT NOT NULL,
@@ -149,7 +145,7 @@ def init_db():
         created_at REAL NOT NULL
     )""")
 
-    c.execute("""
+    cur.execute("""
     CREATE TABLE IF NOT EXISTS confidential_reveals (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         issue_id INTEGER NOT NULL,
@@ -166,23 +162,22 @@ def init_db():
 def seed_data(reset=False):
     init_db()
     conn = get_db()
-    c = conn.cursor()
+    cur = conn.cursor()
 
     if reset:
-        c.execute("DELETE FROM confidential_reveals;")
-        c.execute("DELETE FROM flags;")
-        c.execute("DELETE FROM audit_log;")
-        c.execute("DELETE FROM notes;")
-        c.execute("DELETE FROM trust_ledger;")
-        c.execute("DELETE FROM votes;")
-        c.execute("DELETE FROM memberships;")
-        c.execute("DELETE FROM reports;")
-        c.execute("DELETE FROM issues;")
-        c.execute("DELETE FROM places;")
-        c.execute("DELETE FROM users;")
+        cur.execute("DELETE FROM confidential_reveals;")
+        cur.execute("DELETE FROM flags;")
+        cur.execute("DELETE FROM audit_log;")
+        cur.execute("DELETE FROM notes;")
+        cur.execute("DELETE FROM trust_ledger;")
+        cur.execute("DELETE FROM votes;")
+        cur.execute("DELETE FROM memberships;")
+        cur.execute("DELETE FROM reports;")
+        cur.execute("DELETE FROM issues;")
+        cur.execute("DELETE FROM places;")
+        cur.execute("DELETE FROM users;")
 
-    # Check if users already seeded
-    existing = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    existing = cur.execute("SELECT COUNT(*) FROM users").fetchone()[0]
     now = time.time()
 
     if existing == 0:
@@ -201,16 +196,14 @@ def seed_data(reset=False):
             ("admin_user", "Campus Administrator", "admin", None, 99.0, 0),
         ]
         for uid, name, role, dept, trust, is_new in users:
-            c.execute("INSERT INTO users VALUES (?, ?, ?, ?, ?, ?, ?)",
+            cur.execute("INSERT INTO users VALUES (?, ?, ?, ?, ?, ?, ?)",
                       (uid, name, role, dept, trust, is_new, now))
 
-        # Seed initial trust ledgers
         for uid, name, role, dept, trust, is_new in users:
             if role == "student":
-                c.execute("INSERT INTO trust_ledger (user_id, delta, reason, issue_id, created_at) VALUES (?, ?, ?, ?, ?)",
+                cur.execute("INSERT INTO trust_ledger (user_id, delta, reason, issue_id, created_at) VALUES (?, ?, ?, ?, ?)",
                           (uid, trust - 50.0 if trust != 50.0 else 0.0, "Initial baseline trust", None, now))
 
-        # Seed places
         places = [
             ("Lab 1", "Lab 1", "Labs"),
             ("Lab 2", "Lab 2", "Labs"),
@@ -227,9 +220,8 @@ def seed_data(reset=False):
             ("Hostel", "Hostel", "EE"),
         ]
         for pid, name, odept in places:
-            c.execute("INSERT INTO places VALUES (?, ?, ?)", (pid, name, odept))
+            cur.execute("INSERT INTO places VALUES (?, ?, ?)", (pid, name, odept))
 
-        # Places seeded, zero dummy issues
     conn.commit()
     conn.close()
 

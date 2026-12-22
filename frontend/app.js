@@ -1,24 +1,24 @@
-/* ReportFix frontend: plain JS, no build step.
-   All server/user text is inserted with textContent (never innerHTML). innerHTML is only used for our own constant SVG icon paths. */
-const $ = (s) => document.querySelector(s);
-const st = {
+const $ = (selector) => document.querySelector(selector);
+const state = {
   me: localStorage.getItem('rf_user') || 'student_ali', users: [], tab: null, draft: '', result: null, preview: null,
-  busy: false, autorefresh: false, open: new Set(), f: { q: '', dept: '', pri: '', status: '' }, lastKey: '', tests: null, testsRunning: false,
+  busy: false, autorefresh: false, open: new Set(), filters: { q: '', dept: '', pri: '', status: '' }, lastKey: '',
 };
 const DEPTS = ['EE', 'CSE', 'IS', 'Library', 'Cafeteria', 'Labs'];
 const PRI = { 1: 'Critical', 2: 'High', 3: 'Normal', 4: 'Minor' };
 
-/* ---------- DOM helpers ---------- */
-function h(tag, attrs, ...kids) {
-  const e = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs || {})) {
-    if (k === 'class') e.className = v;
-    else if (k === 'style' && typeof v === 'object') Object.assign(e.style, v);
-    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
-    else if (v !== null && v !== undefined && v !== false) e.setAttribute(k, v);
+
+function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (key === 'class') node.className = value;
+    else if (key === 'style' && typeof value === 'object') Object.assign(node.style, value);
+    else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+    else if (value !== null && value !== undefined && value !== false) node.setAttribute(key, value);
   }
-  for (const k of kids.flat(Infinity)) if (k !== null && k !== undefined && k !== false) e.append(k.nodeType ? k : document.createTextNode(String(k)));
-  return e;
+  for (const child of children.flat(Infinity)) {
+    if (child !== null && child !== undefined && child !== false) node.append(child.nodeType ? child : document.createTextNode(String(child)));
+  }
+  return node;
 }
 const ICONS = {
   report: '<rect x="3" y="3" width="18" height="18" rx="4"/><path d="M12 8v8M8 12h8"/>',
@@ -58,514 +58,475 @@ const ICONS = {
   msg: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
 };
 function icon(name, size = 18) {
-  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  for (const [k, v] of Object.entries({ viewBox: '0 0 24 24', width: size, height: size, fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', class: 'ic' })) s.setAttribute(k, v);
-  s.innerHTML = ICONS[name] || '';
-  return s;
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  for (const [attr, value] of Object.entries({ viewBox: '0 0 24 24', width: size, height: size, fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', class: 'ic' })) svg.setAttribute(attr, value);
+  svg.innerHTML = ICONS[name] || '';
+  return svg;
 }
 
-/* ---------- API ---------- */
 async function api(method, path, body) {
-  const r = await fetch(path, { method, headers: { 'Content-Type': 'application/json', 'X-User-Id': st.me }, body: body ? JSON.stringify(body) : undefined });
-  let j = {};
-  try { j = await r.json(); } catch (e) { /* ignore */ }
-  if (!r.ok) {
-    const msg = j.error || (typeof j.detail === 'string' ? j.detail : Array.isArray(j.detail) ? j.detail.map((d) => d.msg).join('; ') : null) || ('Request failed (HTTP ' + r.status + ')');
-    const err = new Error(msg); err.status = r.status; throw err;
+  const response = await fetch(path, { method, headers: { 'Content-Type': 'application/json', 'X-User-Id': state.me }, body: body ? JSON.stringify(body) : undefined });
+  let data = {};
+  try { data = await response.json(); } catch {}
+  if (!response.ok) {
+    const msg = data.error || (typeof data.detail === 'string' ? data.detail : Array.isArray(data.detail) ? data.detail.map((detail) => detail.msg).join('; ') : null) || ('Request failed (HTTP ' + response.status + ')');
+    const err = new Error(msg); err.status = response.status; throw err;
   }
-  if (method === 'GET' && st.recording) st.recording.push(JSON.stringify(j));
-  return j;
+  if (method === 'GET' && state.recording) state.recording.push(JSON.stringify(data));
+  return data;
 }
 
-/* ---------- feedback ---------- */
+
 function toast(msg, bad) {
-  const t = h('div', { class: 'toast' + (bad ? ' bad' : ''), role: 'status' }, icon(bad ? 'alert' : 'check', 17), h('span', {}, msg));
-  $('#toasts').append(t); setTimeout(() => { t.style.transition = 'opacity .25s'; t.style.opacity = '0'; setTimeout(() => t.remove(), 260); }, 3400);
+  const node = el('div', { class: 'toast' + (bad ? ' bad' : ''), role: 'status' }, icon(bad ? 'alert' : 'check', 17), el('span', {}, msg));
+  $('#toasts').append(node); setTimeout(() => { node.style.transition = 'opacity .25s'; node.style.opacity = '0'; setTimeout(() => node.remove(), 260); }, 3400);
 }
 function modal(title, text, { ok = 'Confirm', danger = false, cancel = 'Cancel', body = null } = {}) {
   return new Promise((resolve) => {
-    const close = (v) => { bg.remove(); document.removeEventListener('keydown', onKey); resolve(v); };
-    const onKey = (e) => { if (e.key === 'Escape') close(false); };
-    const okBtn = h('button', { class: 'btn ' + (danger ? 'danger-solid' : 'primary'), onclick: () => close(true) }, ok);
-    const bg = h('div', { class: 'modal-bg', onclick: (e) => { if (e.target === bg) close(false); } },
-      h('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true' }, h('h3', {}, title), text ? h('p', {}, text) : null, body,
-        h('div', { class: 'row' }, cancel ? h('button', { class: 'btn', onclick: () => close(false) }, cancel) : null, okBtn)));
-    document.body.append(bg); document.addEventListener('keydown', onKey); okBtn.focus();
+    const close = (result) => { backdrop.remove(); document.removeEventListener('keydown', onKey); resolve(result); };
+    const onKey = (event) => { if (event.key === 'Escape') close(false); };
+    const okBtn = el('button', { class: 'btn ' + (danger ? 'danger-solid' : 'primary'), onclick: () => close(true) }, ok);
+    const backdrop = el('div', { class: 'modal-bg', onclick: (event) => { if (event.target === backdrop) close(false); } },
+      el('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true' }, el('h3', {}, title), text ? el('p', {}, text) : null, body,
+        el('div', { class: 'row' }, cancel ? el('button', { class: 'btn', onclick: () => close(false) }, cancel) : null, okBtn)));
+    document.body.append(backdrop); document.addEventListener('keydown', onKey); okBtn.focus();
   });
 }
-async function guard(fn) {
-  try { await fn(); } catch (e) { toast(e.message, true); if (e.status === 401) st.me = (st.users[0] || {}).id || 's1'; }
+async function guard(action) {
+  try { await action(); } catch (error) { toast(error.message, true); if (error.status === 401) state.me = (state.users[0] || {}).id || 's1'; }
   await refresh();
 }
 
-/* ---------- formatting ---------- */
 const fmtTime = (ts) => new Date(ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 const fmtFull = (ts) => new Date(ts * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
 function ago(ts) {
-  const s = Math.max(0, Date.now() / 1000 - ts);
-  if (s < 60) return 'just now'; if (s < 3600) return Math.floor(s / 60) + 'm ago'; if (s < 86400) return Math.floor(s / 3600) + 'h ago'; return Math.floor(s / 86400) + 'd ago';
+  const seconds = Math.max(0, Date.now() / 1000 - ts);
+  if (seconds < 60) return 'just now'; if (seconds < 3600) return Math.floor(seconds / 60) + 'm ago'; if (seconds < 86400) return Math.floor(seconds / 3600) + 'h ago'; return Math.floor(seconds / 86400) + 'd ago';
 }
-const meUser = () => st.users.find((u) => u.id === st.me) || {};
-const cleanName = (n) => String(n || '').replace(/\s*\(.*\)\s*$/, '');
-const initials = (n) => cleanName(n).split(/\s+/).filter((w) => /^[A-Za-z]/.test(w)).slice(0, 2).map((w) => w[0].toUpperCase()).join('') || '?';
+const meUser = () => state.users.find((user) => user.id === state.me) || {};
+const cleanName = (name) => String(name || '').replace(/\s*\(.*\)\s*$/, '');
+const initials = (name) => cleanName(name).split(/\s+/).filter((word) => /^[A-Za-z]/.test(word)).slice(0, 2).map((word) => word[0].toUpperCase()).join('') || '?';
 const AV_COLORS = ['#262626', '#404040', '#525252', '#737373'];
-function avatar(u, size = 32) {
-  let x = 0; for (const c of String(u.id || u.name)) x = (x * 31 + c.charCodeAt(0)) >>> 0;
-  return h('div', { class: 'avatar', style: { background: AV_COLORS[x % AV_COLORS.length], width: size + 'px', height: size + 'px', fontSize: Math.round(size * 0.38) + 'px' } }, initials(u.name));
+function avatar(user, size = 32) {
+  let hash = 0; for (const ch of String(user.id || user.name)) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+  return el('div', { class: 'avatar', style: { background: AV_COLORS[hash % AV_COLORS.length], width: size + 'px', height: size + 'px', fontSize: Math.round(size * 0.38) + 'px' } }, initials(user.name));
 }
-const roleLabel = (u) => u.role === 'staff' ? (u.dept || '') + ' staff' : u.role === 'admin' ? 'Administrator' : 'Student';
-const statusKey = (s) => String(s || '').replace(/\(.*\)/, '').replace(/[^A-Za-z]/g, '');
+const roleLabel = (user) => user.role === 'staff' ? (user.dept || '') + ' staff' : user.role === 'admin' ? 'Administrator' : 'Student';
+const statusKey = (status) => String(status || '').replace(/\(.*\)/, '').replace(/[^A-Za-z]/g, '');
 
-/* ---------- navigation ---------- */
+
 const TABS = {
   student: [['Report', 'report'], ['My issues', 'inbox'], ['Board', 'board'], ['My trust', 'shield']],
   staff: [['Queue', 'list']],
-  admin: [['Dashboard', 'grid'], ['Welfare', 'lock'], ['Students & trust', 'users'], ['Audit log', 'file'], ['Attack tests', 'zap'], ['System health', 'activity']],
+  admin: [['Dashboard', 'grid'], ['Welfare', 'lock'], ['Students & trust', 'users'], ['Audit log', 'file']],
 };
 
 async function loadUsers() {
-  st.users = (await api('GET', '/api/users')).users;
-  // The API returns 'admin' and 'admin_user' as the same person; show one.
-  const seen = new Set(); st.users = st.users.filter((u) => { const k = u.role === 'admin' ? 'admin:' + u.name : u.id; if (seen.has(k)) return false; seen.add(k); return true; });
-  if (!st.users.find((u) => u.id === st.me)) st.me = st.users[0].id;
+  state.users = (await api('GET', '/api/users')).users;
+
+  const seen = new Set(); state.users = state.users.filter((user) => { const key = user.role === 'admin' ? 'admin:' + user.name : user.id; if (seen.has(key)) return false; seen.add(key); return true; });
+  if (!state.users.find((user) => user.id === state.me)) state.me = state.users[0].id;
 }
-function switchUser(id) { st.me = id; localStorage.setItem('rf_user', id); st.tab = null; st.result = null; st.preview = null; st.open.clear(); $('#app').classList.remove('nav-open'); refresh(); }
+function switchUser(id) { state.me = id; localStorage.setItem('rf_user', id); state.tab = null; state.result = null; state.preview = null; state.open.clear(); $('#app').classList.remove('nav-open'); refresh(); }
 
 function renderSide() {
-  const u = meUser(); const tabs = TABS[u.role] || [];
-  if (!st.tab || !tabs.find((t) => t[0] === st.tab)) st.tab = tabs[0][0];
+  const user = meUser(); const tabs = TABS[user.role] || [];
+  if (!state.tab || !tabs.find((tab) => tab[0] === state.tab)) state.tab = tabs[0][0];
   const side = $('#side'); side.innerHTML = '';
   side.append(
-    h('div', { class: 'brand' }, h('div', { class: 'brand-mark' }, icon('wrench', 18)), h('div', {}, h('div', { class: 'brand-name' }, 'ReportFix'), h('div', { class: 'brand-sub' }, 'Campus issue platform'))),
-    h('div', { class: 'nav-label' }, u.role === 'admin' ? 'Administration' : u.role === 'staff' ? 'Department' : 'Student'),
-    h('nav', { class: 'nav' }, tabs.map(([n, ic]) => h('button', { class: n === st.tab ? 'on' : '', onclick: () => { st.tab = n; st.f = { q: '', dept: '', pri: '', status: '' }; $('#app').classList.remove('nav-open'); refresh(); window.scrollTo(0, 0); }, title: n }, icon(ic, 18), h('span', { class: 'lbl' }, n)))),
-    h('div', { class: 'side-foot' }, h('div', { class: 'nav-label' }, 'Acting as'),
-      h('button', { class: 'me-card', title: cleanName(u.name), onclick: (e) => openSwitcher(e.currentTarget, 'up') }, avatar(u, 34),
-        h('div', { class: 'who' }, h('div', { class: 'nm' }, cleanName(u.name)), h('div', { class: 'rl' }, roleLabel(u) + (u.role === 'student' ? ' · trust ' + u.trust : ''))), icon('updown', 16))));
+    el('div', { class: 'brand' }, el('div', { class: 'brand-mark' }, icon('wrench', 18)), el('div', {}, el('div', { class: 'brand-name' }, 'ReportFix'), el('div', { class: 'brand-sub' }, 'Campus issue platform'))),
+    el('div', { class: 'nav-label' }, user.role === 'admin' ? 'Administration' : user.role === 'staff' ? 'Department' : 'Student'),
+    el('nav', { class: 'nav' }, tabs.map(([name, iconName]) => el('button', { class: name === state.tab ? 'on' : '', onclick: () => { state.tab = name; state.filters = { q: '', dept: '', pri: '', status: '' }; $('#app').classList.remove('nav-open'); refresh(); window.scrollTo(0, 0); }, title: name }, icon(iconName, 18), el('span', { class: 'lbl' }, name)))),
+    el('div', { class: 'side-foot' }, el('div', { class: 'nav-label' }, 'Acting as'),
+      el('button', { class: 'me-card', title: cleanName(user.name), onclick: (event) => openSwitcher(event.currentTarget, 'up') }, avatar(user, 34),
+        el('div', { class: 'who' }, el('div', { class: 'nm' }, cleanName(user.name)), el('div', { class: 'rl' }, roleLabel(user) + (user.role === 'student' ? ' · trust ' + user.trust : ''))), icon('updown', 16))));
 }
 function toggleSidebar() { $('#app').classList.toggle('nav-open'); }
 localStorage.removeItem('rf_side');
 
 function renderTop() {
-  const u = meUser(); const top = $('#top'); top.innerHTML = '';
+  const user = meUser(); const top = $('#top'); top.innerHTML = '';
   top.append(
-    h('button', { class: 'btn ghost menu-btn', 'aria-label': 'Menu', onclick: toggleSidebar }, icon('sidebar', 20)),
-    h('h1', {}, st.tab === 'Queue' ? (u.dept + ' queue') : st.tab));
+    el('button', { class: 'btn ghost menu-btn', 'aria-label': 'Menu', onclick: toggleSidebar }, icon('sidebar', 20)),
+    el('h1', {}, state.tab === 'Queue' ? (user.dept + ' queue') : state.tab));
 }
-function openSwitcher(anchor, dir) {
-  const r = anchor.getBoundingClientRect();
-  const close = () => { bd.remove(); pop.remove(); };
+function openSwitcher(anchor, direction) {
+  const rect = anchor.getBoundingClientRect();
+  const close = () => { backdrop.remove(); popover.remove(); };
   const group = (label, role) => {
-    const us = st.users.filter((x) => x.role === role); if (!us.length) return null;
-    return [h('div', { class: 'pop-h' }, label), us.map((x) => h('button', { class: 'pop-user' + (x.id === st.me ? ' on' : ''), onclick: () => { close(); switchUser(x.id); } },
-      avatar(x, 30), h('div', {}, h('div', { class: 'nm' }, cleanName(x.name)), h('div', { class: 'rl' }, roleLabel(x) + (x.new ? ' · new account' : ''))),
-      x.role === 'student' ? h('span', { class: 'tr' }, x.trust) : null, x.id === st.me ? icon('check', 16) : null))];
+    const people = state.users.filter((person) => person.role === role); if (!people.length) return null;
+    return [el('div', { class: 'pop-h' }, label), people.map((person) => el('button', { class: 'pop-user' + (person.id === state.me ? ' on' : ''), onclick: () => { close(); switchUser(person.id); } },
+      avatar(person, 30), el('div', {}, el('div', { class: 'nm' }, cleanName(person.name)), el('div', { class: 'rl' }, roleLabel(person) + (person.new ? ' · new account' : ''))),
+      person.role === 'student' ? el('span', { class: 'tr' }, person.trust) : null, person.id === state.me ? icon('check', 16) : null))];
   };
-  const bd = h('div', { class: 'pop-backdrop', onclick: close });
-  const pop = h('div', { class: 'pop' }, group('Students', 'student'), group('Department staff', 'staff'), group('Admin', 'admin'),
-    h('div', { class: 'pop-foot' },
-      h('button', { class: 'btn sm', onclick: () => { close(); addUserDialog(); } }, icon('plususer', 15), 'Add user'),
-      h('button', { class: 'btn sm danger', onclick: async () => { close(); if (await modal('Reset all data?', 'Every issue, vote and trust change will be wiped and the demo data reseeded.', { ok: 'Reset everything', danger: true })) guard(async () => { await api('POST', '/api/judge/reset'); st.me = 'student_ali'; st.tab = null; st.result = null; st.tests = null; await loadUsers(); toast('Data reset'); }); } }, icon('trash', 15), 'Reset data')));
-  document.body.append(bd, pop);
-  const w = 340; let left = Math.min(Math.max(8, dir === 'up' ? r.left : r.right - w), window.innerWidth - w - 8);
-  pop.style.left = left + 'px';
-  if (dir === 'up') pop.style.bottom = (window.innerHeight - r.top + 8) + 'px'; else pop.style.top = (r.bottom + 8) + 'px';
+  const backdrop = el('div', { class: 'pop-backdrop', onclick: close });
+  const popover = el('div', { class: 'pop' }, group('Students', 'student'), group('Department staff', 'staff'), group('Admin', 'admin'),
+    el('div', { class: 'pop-foot' },
+      el('button', { class: 'btn sm', onclick: () => { close(); addUserDialog(); } }, icon('plususer', 15), 'Add user'),
+      el('button', { class: 'btn sm danger', onclick: async () => { close(); if (await modal('Reset all data?', 'Every issue, vote and trust change will be wiped and the demo data reseeded.', { ok: 'Reset everything', danger: true })) guard(async () => { await api('POST', '/api/judge/reset'); state.me = 'student_ali'; state.tab = null; state.result = null; await loadUsers(); toast('Data reset'); }); } }, icon('trash', 15), 'Reset data')));
+  document.body.append(backdrop, popover);
+  const width = 340; let left = Math.min(Math.max(8, direction === 'up' ? rect.left : rect.right - width), window.innerWidth - width - 8);
+  popover.style.left = left + 'px';
+  if (direction === 'up') popover.style.bottom = (window.innerHeight - rect.top + 8) + 'px'; else popover.style.top = (rect.bottom + 8) + 'px';
 }
 
 async function addUserDialog() {
-  const name = h('input', { class: 'input', placeholder: 'Full name', maxlength: 60 });
-  const role = h('select', { class: 'select' }, [['student', 'Student'], ['staff', 'Department staff'], ['admin', 'Admin']].map(([v, t]) => h('option', { value: v }, t)));
-  const dept = h('select', { class: 'select' }, DEPTS.map((d) => h('option', { value: d }, d)));
-  const deptField = h('label', { class: 'field', hidden: true }, h('span', {}, 'Department'), dept);
+  const name = el('input', { class: 'input', placeholder: 'Full name', maxlength: 60 });
+  const role = el('select', { class: 'select' }, [['student', 'Student'], ['staff', 'Department staff'], ['admin', 'Admin']].map(([value, text]) => el('option', { value: value }, text)));
+  const dept = el('select', { class: 'select' }, DEPTS.map((option) => el('option', { value: option }, option)));
+  const deptField = el('label', { class: 'field', hidden: true }, el('span', {}, 'Department'), dept);
   role.addEventListener('change', () => { deptField.hidden = role.value !== 'staff'; });
-  name.addEventListener('keydown', (e) => { if (e.key === 'Enter') name.closest('.modal').querySelector('.btn.primary').click(); });
-  const body = h('div', { class: 'stack' }, h('label', { class: 'field' }, h('span', {}, 'Name'), name), h('label', { class: 'field' }, h('span', {}, 'Role'), role), deptField);
+  name.addEventListener('keydown', (event) => { if (event.key === 'Enter') name.closest('.modal').querySelector('.btn.primary').click(); });
+  const body = el('div', { class: 'stack' }, el('label', { class: 'field' }, el('span', {}, 'Name'), name), el('label', { class: 'field' }, el('span', {}, 'Role'), role), deptField);
   setTimeout(() => name.focus(), 0);
   if (!await modal('Add user', null, { ok: 'Create', body })) return;
   guard(async () => {
     if (!name.value.trim()) throw new Error('Enter a name');
-    const res = await api('POST', '/api/judge/new-student', { name: name.value.trim(), role: role.value, dept: role.value === 'staff' ? dept.value : null });
-    st.me = res.user.id; localStorage.setItem('rf_user', st.me); st.tab = null; await loadUsers(); toast('Created ' + res.user.name);
+    const result = await api('POST', '/api/judge/new-student', { name: name.value.trim(), role: role.value, dept: role.value === 'staff' ? dept.value : null });
+    state.me = result.user.id; localStorage.setItem('rf_user', state.me); state.tab = null; await loadUsers(); toast('Created ' + result.user.name);
   });
 }
 
-/* ---------- issue card ---------- */
-const priPill = (i) => i.confidential ? h('span', { class: 'pill conf' }, icon('lock', 12), 'Confidential') : h('span', { class: 'pill P' + i.priority }, h('span', { class: 'dot' }), 'P' + i.priority + ' · ' + (PRI[i.priority] || ''));
-const statusPill = (s) => h('span', { class: 'pill s-' + statusKey(s) }, s);
+const priPill = (issue) => issue.confidential ? el('span', { class: 'pill conf' }, icon('lock', 12), 'Confidential') : el('span', { class: 'pill P' + issue.priority }, el('span', { class: 'dot' }), 'P' + issue.priority + ' · ' + (PRI[issue.priority] || ''));
+const statusPill = (status) => el('span', { class: 'pill s-' + statusKey(status) }, status);
 
-function issueCard(i, role) {
-  const card = h('article', { class: 'issue ' + (i.confidential ? 'conf' : 'P' + i.priority) });
-  const body = h('div', { class: 'issue-body' });
-  const pills = h('div', { class: 'issue-pills' }, priPill(i), statusPill(i.status),
-    i.escalated ? h('span', { class: 'pill bad' }, icon('alert', 12), 'Escalated') : null,
-    i.needs_reroute ? h('span', { class: 'pill warn' }, icon('flag', 12), 'Needs reroute') : null,
-    i.my_vote ? h('span', { class: 'pill' }, 'You voted: ' + i.my_vote) : null);
-  const main = h('div', { class: 'issue-main' },
-    h('div', { class: 'issue-title' }, i.type_label || 'Issue', h('span', { class: 'issue-id' }, '#' + i.id)),
-    h('div', { class: 'issue-meta' }, h('span', {}, icon('pin', 14), i.place || 'Unknown place'), h('span', {}, icon('building', 14), i.dept || '—'),
-      i.timeline && i.timeline.length ? h('span', {}, icon('clock', 14), 'Updated ' + ago(i.timeline[i.timeline.length - 1].ts)) : null),
+function issueCard(issue, role) {
+  const card = el('article', { class: 'issue ' + (issue.confidential ? 'conf' : 'P' + issue.priority) });
+  const body = el('div', { class: 'issue-body' });
+  const pills = el('div', { class: 'issue-pills' }, priPill(issue), statusPill(issue.status),
+    issue.escalated ? el('span', { class: 'pill bad' }, icon('alert', 12), 'Escalated') : null,
+    issue.needs_reroute ? el('span', { class: 'pill warn' }, icon('flag', 12), 'Needs reroute') : null,
+    issue.my_vote ? el('span', { class: 'pill' }, 'You voted: ' + issue.my_vote) : null);
+  const main = el('div', { class: 'issue-main' },
+    el('div', { class: 'issue-title' }, issue.type_label || 'Issue', el('span', { class: 'issue-id' }, '#' + issue.id)),
+    el('div', { class: 'issue-meta' }, el('span', {}, icon('pin', 14), issue.place || 'Unknown place'), el('span', {}, icon('building', 14), issue.dept || '—'),
+      issue.timeline && issue.timeline.length ? el('span', {}, icon('clock', 14), 'Updated ' + ago(issue.timeline[issue.timeline.length - 1].ts)) : null),
     pills);
 
   let side = null;
-  if (!i.confidential) {
-    const canJoin = role === 'student' && i.can_join;
-    side = h('div', { class: 'metoo' + (canJoin ? ' btnish' : ''), title: canJoin ? 'I have this problem too' : 'Students affected',
-      onclick: canJoin ? () => guard(async () => { await api('POST', '/api/issues/' + i.id + '/join'); toast('You joined issue #' + i.id); }) : null },
-    h('b', {}, i.me_too ?? i.affected_count ?? 0), h('small', {}, canJoin ? '+ Me too' : 'affected'));
+  if (!issue.confidential) {
+    const canJoin = role === 'student' && issue.can_join;
+    side = el('div', { class: 'metoo' + (canJoin ? ' btnish' : ''), title: canJoin ? 'I have this problem too' : 'Students affected',
+      onclick: canJoin ? () => guard(async () => { await api('POST', '/api/issues/' + issue.id + '/join'); toast('You joined issue #' + issue.id); }) : null },
+    el('b', {}, issue.me_too ?? issue.affected_count ?? 0), el('small', {}, canJoin ? '+ Me too' : 'affected'));
   }
-  body.append(h('div', { class: 'issue-top' }, main, side));
+  body.append(el('div', { class: 'issue-top' }, main, side));
 
-  const alerts = h('div', { class: 'issue-alerts' });
-  if (i.crowd && i.crowd.brigading) alerts.append(h('div', { class: 'alert bad' }, icon('alert', 16), h('div', {}, 'Brigading detected')));
-  if (i.recurrence_of) alerts.append(h('div', { class: 'alert warn' }, icon('info', 16), h('div', {}, 'Possible recurrence of issue #' + i.recurrence_of)));
-  (i.flags || []).forEach((f) => alerts.append(h('div', { class: 'alert warn' }, icon('flag', 16), h('div', {}, h('b', {}, f.kind + ': '), f.detail))));
+  const alerts = el('div', { class: 'issue-alerts' });
+  if (issue.crowd && issue.crowd.brigading) alerts.append(el('div', { class: 'alert bad' }, icon('alert', 16), el('div', {}, 'Brigading detected')));
+  if (issue.recurrence_of) alerts.append(el('div', { class: 'alert warn' }, icon('info', 16), el('div', {}, 'Possible recurrence of issue #' + issue.recurrence_of)));
+  (issue.flags || []).forEach((flag) => alerts.append(el('div', { class: 'alert warn' }, icon('flag', 16), el('div', {}, el('b', {}, flag.kind + ': '), flag.detail))));
   if (alerts.childNodes.length) body.append(alerts);
-  (i.my_reports || []).forEach((t) => body.append(h('div', { class: 'quote' }, h('span', { class: 'muted' }, 'You wrote: '), '“', t, '”')));
+  (issue.my_reports || []).forEach((myText) => body.append(el('div', { class: 'quote' }, el('span', { class: 'muted' }, 'You wrote: '), '“', myText, '”')));
 
-  if (i.status === 'Reopened') body.append(reopenedPanel(i, role));
-  else if (i.vote && String(i.status).startsWith('Resolved')) body.append(votePanel(i, role));
+  if (issue.status === 'Reopened') body.append(reopenedPanel(issue, role));
+  else if (issue.vote && String(issue.status).startsWith('Resolved')) body.append(votePanel(issue, role));
 
-  // collapsible details
-  const det = h('div', { class: 'details' });
-  if (role !== 'student' && (i.reports || []).length) det.append(h('div', {}, h('div', { class: 'sub-label' }, 'Original reports'), i.reports.map((r) => h('div', { class: 'quote' }, '“', r.text, '”',
-    r.injection ? h('span', { class: 'q-flag' }, 'instruction-like text ignored') : null, r.shouting ? h('span', { class: 'q-flag' }, 'shouting ignored') : null))));
-  if (i.reporters) det.append(h('div', {}, h('div', { class: 'sub-label' }, 'Reporters'),
-    Array.isArray(i.reporters) ? h('div', { class: 'stack', style: { gap: '6px' } }, i.reporters.map((r) => h('div', { class: 'row', style: { fontSize: '13px' } }, avatar(r, 24), h('b', {}, cleanName(r.name)), h('span', { class: 'muted' }, r.kind))))
-      : h('div', { class: 'text-2' }, i.reporters)));
-  if ((i.notes || []).length) det.append(h('div', {}, h('div', { class: 'sub-label' }, 'Staff notes'), i.notes.map((n) => h('div', { class: 'quote' }, h('b', {}, n.who + ': '), n.text))));
-  if ((i.timeline || []).length) det.append(h('div', {}, h('div', { class: 'sub-label' }, 'Timeline'), h('ul', { class: 'timeline' }, i.timeline.map((t) => h('li', {}, h('time', {}, fmtFull(t.ts)), t.text)))));
-  if (det.childNodes.length) {
-    const isOpen = st.open.has(i.id);
-    if (!isOpen) det.hidden = true;
-    const tg = h('button', { class: 'toggle' + (isOpen ? ' open' : ''), onclick: () => { const o = det.hidden; det.hidden = !o; tg.classList.toggle('open', o); tg.firstChild.textContent = o ? 'Hide details' : 'Show details'; o ? st.open.add(i.id) : st.open.delete(i.id); } },
+
+  const details = el('div', { class: 'details' });
+  if (role !== 'student' && (issue.reports || []).length) details.append(el('div', {}, el('div', { class: 'sub-label' }, 'Original reports'), issue.reports.map((report) => el('div', { class: 'quote' }, '“', report.text, '”',
+    report.injection ? el('span', { class: 'q-flag' }, 'instruction-like text ignored') : null, report.shouting ? el('span', { class: 'q-flag' }, 'shouting ignored') : null))));
+  if (issue.reporters) details.append(el('div', {}, el('div', { class: 'sub-label' }, 'Reporters'),
+    Array.isArray(issue.reporters) ? el('div', { class: 'stack', style: { gap: '6px' } }, issue.reporters.map((reporter) => el('div', { class: 'row', style: { fontSize: '13px' } }, avatar(reporter, 24), el('b', {}, cleanName(reporter.name)), el('span', { class: 'muted' }, reporter.kind))))
+      : el('div', { class: 'text-2' }, issue.reporters)));
+  if ((issue.notes || []).length) details.append(el('div', {}, el('div', { class: 'sub-label' }, 'Staff notes'), issue.notes.map((note) => el('div', { class: 'quote' }, el('b', {}, note.who + ': '), note.text))));
+  if ((issue.timeline || []).length) details.append(el('div', {}, el('div', { class: 'sub-label' }, 'Timeline'), el('ul', { class: 'timeline' }, issue.timeline.map((entry) => el('li', {}, el('time', {}, fmtFull(entry.ts)), entry.text)))));
+  if (details.childNodes.length) {
+    const isOpen = state.open.has(issue.id);
+    if (!isOpen) details.hidden = true;
+    const toggle = el('button', { class: 'toggle' + (isOpen ? ' open' : ''), onclick: () => { const wasHidden = details.hidden; details.hidden = !wasHidden; toggle.classList.toggle('open', wasHidden); toggle.firstChild.textContent = wasHidden ? 'Hide details' : 'Show details'; wasHidden ? state.open.add(issue.id) : state.open.delete(issue.id); } },
       isOpen ? 'Hide details' : 'Show details', icon('chevron', 14));
-    body.append(tg, det);
+    body.append(toggle, details);
   }
   card.append(body);
-  const actions = actionBar(i, role);
+  const actions = actionBar(issue, role);
   if (actions) card.append(actions);
   return card;
 }
 
-function votePanel(i, role) {
-  const v = i.vote; const nc = v.confirm_count ?? v.confirms ?? 0; const nd = v.dispute_count ?? v.disputes ?? 0; const tot = Math.max(nc + nd, 0.0001);
-  const p = h('div', { class: 'vote' },
-    h('div', { class: 'row', style: { justifyContent: 'space-between' } }, h('b', { style: { fontSize: '13.5px' } }, 'Is it really fixed?'),
-      h('span', { class: 'muted', style: { fontSize: '12.5px' } }, v.affected + ' affected' + (i.deadline ? ' · voting closes ' + fmtTime(i.deadline) : ''))),
-    h('div', { class: 'vote-bar' }, h('div', { class: 'c', style: { width: (100 * nc / tot) + '%' } }), h('div', { class: 'd', style: { width: (100 * nd / tot) + '%' } })),
-    h('div', { class: 'vote-legend' }, h('span', {}, h('i', { style: { background: '#111111' } }), nc + ' confirm'), h('span', {}, h('i', { style: { background: '#a3a3a3' } }), nd + ' dispute')));
-  if (role === 'student' && i.my_vote) {
-    const need = v.disputes_needed || 0;
-    p.append(h('div', { class: 'vote-state' }, icon(i.my_vote === 'confirm' ? 'check' : 'flag', 14),
-      i.my_vote === 'confirm' ? 'You confirmed the fix'
-        : 'You said it isn’t fixed' + (need > 0 ? ' · ' + need + ' more affected student' + (need > 1 ? 's' : '') + ' needed to reopen' : '')));
+function votePanel(issue, role) {
+  const tally = issue.vote; const confirmCount = tally.confirm_count ?? tally.confirms ?? 0; const disputeCount = tally.dispute_count ?? tally.disputes ?? 0; const total = Math.max(confirmCount + disputeCount, 0.0001);
+  const panel = el('div', { class: 'vote' },
+    el('div', { class: 'row', style: { justifyContent: 'space-between' } }, el('b', { style: { fontSize: '13.5px' } }, 'Is it really fixed?'),
+      el('span', { class: 'muted', style: { fontSize: '12.5px' } }, tally.affected + ' affected' + (issue.deadline ? ' · voting closes ' + fmtTime(issue.deadline) : ''))),
+    el('div', { class: 'vote-bar' }, el('div', { class: 'c', style: { width: (100 * confirmCount / total) + '%' } }), el('div', { class: 'd', style: { width: (100 * disputeCount / total) + '%' } })),
+    el('div', { class: 'vote-legend' }, el('span', {}, el('i', { style: { background: '#111111' } }), confirmCount + ' confirm'), el('span', {}, el('i', { style: { background: '#a3a3a3' } }), disputeCount + ' dispute')));
+  if (role === 'student' && issue.my_vote) {
+    const needed = tally.disputes_needed || 0;
+    panel.append(el('div', { class: 'vote-state' }, icon(issue.my_vote === 'confirm' ? 'check' : 'flag', 14),
+      issue.my_vote === 'confirm' ? 'You confirmed the fix'
+        : 'You said it isn’t fixed' + (needed > 0 ? ' · ' + needed + ' more affected student' + (needed > 1 ? 's' : '') + ' needed to reopen' : '')));
   }
-  if (role !== 'student' && (i.disputes || []).length) p.append(disputeQuotes(i.disputes));
-  if (role === 'student' && i.can_vote) {
-    const cm = h('input', { class: 'input sm', placeholder: 'What’s still wrong? (needed to dispute)' });
+  if (role !== 'student' && (issue.disputes || []).length) panel.append(disputeQuotes(issue.disputes));
+  if (role === 'student' && issue.can_vote) {
+    const commentInput = el('input', { class: 'input sm', placeholder: 'What’s still wrong? (needed to dispute)' });
     const vote = (choice) => guard(async () => {
-      if (choice === 'dispute' && !cm.value.trim()) { cm.focus(); throw new Error('Say what’s still wrong so staff can fix it'); }
-      const r = await api('POST', '/api/issues/' + i.id + '/vote', { choice, comment: cm.value.trim() });
+      if (choice === 'dispute' && !commentInput.value.trim()) { commentInput.focus(); throw new Error('Say what’s still wrong so staff can fix it'); }
+      const response = await api('POST', '/api/issues/' + issue.id + '/vote', { choice, comment: commentInput.value.trim() });
       if (choice === 'confirm') toast('You confirmed the fix');
-      else toast(r.reopen_result && r.reopen_result.action === 'reopened' ? 'Reopened and sent back to ' + i.dept + ' staff' : 'Dispute recorded');
+      else toast(response.reopen_result && response.reopen_result.action === 'reopened' ? 'Reopened and sent back to ' + issue.dept + ' staff' : 'Dispute recorded');
     });
-    p.append(h('div', { class: 'row', style: { marginTop: '12px' } }, h('div', { style: { flex: 1, minWidth: '180px' } }, cm),
-      h('button', { class: 'btn sm ok', onclick: () => vote('confirm') }, icon('check', 14), i.my_vote === 'confirm' ? 'Confirmed' : 'Confirm fixed'),
-      h('button', { class: 'btn sm danger', onclick: () => vote('dispute') }, icon('x', 14), i.my_vote === 'dispute' ? 'Update dispute' : 'Dispute')));
+    panel.append(el('div', { class: 'row', style: { marginTop: '12px' } }, el('div', { style: { flex: 1, minWidth: '180px' } }, commentInput),
+      el('button', { class: 'btn sm ok', onclick: () => vote('confirm') }, icon('check', 14), issue.my_vote === 'confirm' ? 'Confirmed' : 'Confirm fixed'),
+      el('button', { class: 'btn sm danger', onclick: () => vote('dispute') }, icon('x', 14), issue.my_vote === 'dispute' ? 'Update dispute' : 'Dispute')));
   }
-  return p;
+  return panel;
 }
 
 function disputeQuotes(list) {
-  return h('div', { style: { marginTop: '10px' } }, h('div', { class: 'sub-label' }, 'What students said'), list.map((t) => h('div', { class: 'quote' }, '“', t, '”')));
+  return el('div', { style: { marginTop: '10px' } }, el('div', { class: 'sub-label' }, 'What students said'), list.map((text) => el('div', { class: 'quote' }, '“', text, '”')));
 }
 
-function reopenedPanel(i, role) {
-  const p = h('div', { class: 'vote' },
-    h('div', { class: 'row' }, icon('flag', 15), h('b', { style: { fontSize: '13.5px' } }, role === 'student' ? 'Reopened · sent back to ' + i.dept + ' staff' : 'Reopened · students say it isn’t fixed'),
-      i.reopen_count > 1 ? h('span', { class: 'pill' }, 'Reopened ' + i.reopen_count + '×') : null));
-  if ((i.disputes || []).length) p.append(disputeQuotes(i.disputes));
-  return p;
-}
-
-function actionBar(i, role) {
-  if (role === 'student') return null;
-  const bar = h('div', { class: 'issue-actions' });
-  const next = { New: ['Acknowledged', 'In Progress'], Acknowledged: ['In Progress', 'Resolved'], 'In Progress': ['Acknowledged', 'Resolved'], Reopened: ['Acknowledged', 'In Progress', 'Resolved'] }[i.status] || [];
-  if (next.length) {
-    const note = h('input', { class: 'input sm', placeholder: i.reopen_count ? 'Note required to resolve a reopened issue' : 'Add a note (optional)' });
-    bar.append(h('div', { class: 'row' }, h('span', { class: 'lbl' }, 'Status'), note,
-      next.map((n) => h('button', { class: 'btn sm' + (n === 'Resolved' ? ' ok' : ''), onclick: () => guard(async () => { await api('POST', '/api/issues/' + i.id + '/status', { status: n, note: note.value }); toast('#' + i.id + ' marked ' + n); }) }, n === 'Resolved' ? icon('check', 14) : null, n))));
+function reopenedPanel(issue, role) {
+  const panel = el('div', { class: 'vote' },
+    el('div', { class: 'row' }, icon('flag', 15), el('b', { style: { fontSize: '13.5px' } }, role === 'student' ? 'Reopened · sent back to ' + issue.dept + ' staff' : 'Reopened · students say it isn’t fixed'),
+      issue.reopen_count > 1 ? el('span', { class: 'pill' }, 'Reopened ' + issue.reopen_count + '×') : null));
+  if ((issue.disputes || []).length) panel.append(disputeQuotes(issue.disputes));
+  if (role !== 'student') {
+    const fixNote = el('input', { class: 'input sm', placeholder: 'What did you fix this time?' });
+    const markFixed = () => guard(async () => {
+      if (!fixNote.value.trim()) { fixNote.focus(); throw new Error('Say what you fixed so students can check'); }
+      await api('POST', '/api/issues/' + issue.id + '/status', { status: 'Resolved', note: fixNote.value.trim() });
+      toast('#' + issue.id + ' marked fixed. Students can vote again');
+    });
+    fixNote.addEventListener('keydown', (event) => { if (event.key === 'Enter') markFixed(); });
+    panel.append(el('div', { class: 'row', style: { marginTop: '12px' } },
+      el('div', { style: { flex: 1, minWidth: '200px' } }, fixNote),
+      el('button', { class: 'btn sm ok', onclick: markFixed }, icon('check', 14), 'Fixed now')));
   }
-  if (role === 'staff' && !i.confidential) {
-    const rs = h('input', { class: 'input sm', placeholder: 'Why is this the wrong department?' });
-    bar.append(h('div', { class: 'row' }, h('span', { class: 'lbl' }, 'Routing'), rs,
-      h('button', { class: 'btn sm', onclick: () => guard(async () => { await api('POST', '/api/issues/' + i.id + '/reject-dept', { reason: rs.value }); toast('Sent back to admin for rerouting'); }) }, icon('flag', 14), 'Wrong department')));
+  return panel;
+}
+
+function actionBar(issue, role) {
+  if (role === 'student') return null;
+  const bar = el('div', { class: 'issue-actions' });
+  const next = { New: ['Acknowledged', 'In Progress'], Acknowledged: ['In Progress', 'Resolved'], 'In Progress': ['Acknowledged', 'Resolved'], Reopened: ['Acknowledged', 'In Progress'] }[issue.status] || [];
+  if (next.length) {
+    const note = el('input', { class: 'input sm', placeholder: issue.reopen_count ? 'Note required to resolve a reopened issue' : 'Add a note (optional)' });
+    bar.append(el('div', { class: 'row' }, el('span', { class: 'lbl' }, 'Status'), note,
+      next.map((status) => el('button', { class: 'btn sm' + (status === 'Resolved' ? ' ok' : ''), onclick: () => guard(async () => { await api('POST', '/api/issues/' + issue.id + '/status', { status: status, note: note.value }); toast('#' + issue.id + ' marked ' + status); }) }, status === 'Resolved' ? icon('check', 14) : null, status))));
+  }
+  if (role === 'staff' && !issue.confidential) {
+    const reasonInput = el('input', { class: 'input sm', placeholder: 'Why is this the wrong department?' });
+    bar.append(el('div', { class: 'row' }, el('span', { class: 'lbl' }, 'Routing'), reasonInput,
+      el('button', { class: 'btn sm', onclick: () => guard(async () => { await api('POST', '/api/issues/' + issue.id + '/reject-dept', { reason: reasonInput.value }); toast('Sent back to admin for rerouting'); }) }, icon('flag', 14), 'Wrong department')));
   }
   if (role === 'admin') {
-    const dsel = h('select', { class: 'select sm' }, h('option', { value: '' }, 'Keep department'), DEPTS.map((d) => h('option', { value: d }, d)));
-    const psel = h('select', { class: 'select sm' }, h('option', { value: '' }, 'Keep priority'), [1, 2, 3, 4].map((p) => h('option', { value: p }, 'P' + p + ' · ' + PRI[p])));
-    const fake = h('input', { type: 'checkbox' }); const rs = h('input', { class: 'input sm', placeholder: 'Reason (required)' });
-    bar.append(h('div', { class: 'row' }, h('span', { class: 'lbl' }, 'Override'), dsel, psel, h('label', { class: 'row', style: { gap: '5px', fontSize: '13px', cursor: 'pointer' } }, fake, 'Mark fake'), rs,
-      h('button', { class: 'btn sm primary', onclick: () => guard(async () => { await api('POST', '/api/issues/' + i.id + '/override', { dept: dsel.value, priority: psel.value ? Number(psel.value) : null, fake: fake.checked, reason: rs.value }); toast('Override applied to #' + i.id); }) }, 'Apply')));
-    if (String(i.status).startsWith('Resolved')) bar.append(h('div', { class: 'row' }, h('span', { class: 'lbl' }, 'Voting'),
-      h('button', { class: 'btn sm', onclick: () => guard(async () => { await api('POST', '/api/issues/' + i.id + '/close-vote'); toast('Voting closed for #' + i.id); }) }, icon('clock', 14), 'Close voting now')));
-    if (i.confidential) {
-      const rr = h('input', { class: 'input sm', placeholder: 'Reason for revealing the reporter (logged)' });
-      bar.append(h('div', { class: 'row' }, h('span', { class: 'lbl' }, 'Identity'), rr,
-        h('button', { class: 'btn sm danger', onclick: () => guard(async () => { const r = await api('POST', '/api/issues/' + i.id + '/reveal', { reason: rr.value }); await modal('Reporter identity', null, { ok: 'Done', cancel: null, body: h('div', { class: 'stack' }, h('div', { style: { fontSize: '18px', fontWeight: 700 } }, r.reporter), h('div', { class: 'alert warn' }, icon('file', 16), h('div', {}, 'This reveal has been written to the audit log.'))) }); }) }, icon('eye', 14), 'Reveal identity')));
+    const deptSelect = el('select', { class: 'select sm' }, el('option', { value: '' }, 'Keep department'), DEPTS.map((dept) => el('option', { value: dept }, dept)));
+    const prioritySelect = el('select', { class: 'select sm' }, el('option', { value: '' }, 'Keep priority'), [1, 2, 3, 4].map((priority) => el('option', { value: priority }, 'P' + priority + ' · ' + PRI[priority])));
+    const fakeCheckbox = el('input', { type: 'checkbox' }); const reasonInput = el('input', { class: 'input sm', placeholder: 'Reason (required)' });
+    bar.append(el('div', { class: 'row' }, el('span', { class: 'lbl' }, 'Override'), deptSelect, prioritySelect, el('label', { class: 'row', style: { gap: '5px', fontSize: '13px', cursor: 'pointer' } }, fakeCheckbox, 'Mark fake'), reasonInput,
+      el('button', { class: 'btn sm primary', onclick: () => guard(async () => { await api('POST', '/api/issues/' + issue.id + '/override', { dept: deptSelect.value, priority: prioritySelect.value ? Number(prioritySelect.value) : null, fake: fakeCheckbox.checked, reason: reasonInput.value }); toast('Override applied to #' + issue.id); }) }, 'Apply')));
+    if (String(issue.status).startsWith('Resolved')) bar.append(el('div', { class: 'row' }, el('span', { class: 'lbl' }, 'Voting'),
+      el('button', { class: 'btn sm', onclick: () => guard(async () => { await api('POST', '/api/admin/issues/' + issue.id + '/close-vote'); toast('Voting closed for #' + issue.id); }) }, icon('clock', 14), 'Close voting now')));
+    if (issue.confidential) {
+      const revealReason = el('input', { class: 'input sm', placeholder: 'Reason for revealing the reporter (logged)' });
+      bar.append(el('div', { class: 'row' }, el('span', { class: 'lbl' }, 'Identity'), revealReason,
+        el('button', { class: 'btn sm danger', onclick: () => guard(async () => { const response = await api('POST', '/api/issues/' + issue.id + '/reveal', { reason: revealReason.value }); await modal('Reporter identity', null, { ok: 'Done', cancel: null, body: el('div', { class: 'stack' }, el('div', { style: { fontSize: '18px', fontWeight: 700 } }, response.reporter), el('div', { class: 'alert warn' }, icon('file', 16), el('div', {}, 'This reveal has been written to the audit log.'))) }); }) }, icon('eye', 14), 'Reveal identity')));
     }
   }
   return bar.childNodes.length ? bar : null;
 }
 
-/* ---------- lists with filters ---------- */
-function emptyState(ic, title) { return h('div', { class: 'empty' }, icon(ic, 34), h('b', {}, title)); }
 
-function issueList(m, issues, role, { empty = ['inbox', 'Nothing here yet'], filters = true } = {}) {
-  const list = h('div', { class: 'stack' });
+function emptyState(iconName, title) { return el('div', { class: 'empty' }, icon(iconName, 34), el('b', {}, title)); }
+
+function issueList(container, issues, role, { empty = ['inbox', 'Nothing here yet'], filters = true } = {}) {
+  const list = el('div', { class: 'stack' });
   const draw = () => {
-    const f = st.f; const q = f.q.trim().toLowerCase();
-    const shown = issues.filter((i) => (!q || [i.type_label, i.place, i.dept, i.reason, '#' + i.id].join(' ').toLowerCase().includes(q))
-      && (!f.dept || i.dept === f.dept) && (!f.pri || String(i.priority) === f.pri) && (!f.status || statusKey(i.status) === f.status));
+    const filter = state.filters; const query = filter.q.trim().toLowerCase();
+    const shown = issues.filter((issue) => (!query || [issue.type_label, issue.place, issue.dept, issue.reason, '#' + issue.id].join(' ').toLowerCase().includes(query))
+      && (!filter.dept || issue.dept === filter.dept) && (!filter.pri || String(issue.priority) === filter.pri) && (!filter.status || statusKey(issue.status) === filter.status));
     list.innerHTML = '';
     if (!issues.length) list.append(emptyState(...empty));
     else if (!shown.length) list.append(emptyState('search', 'No issues match these filters'));
-    else shown.forEach((i) => list.append(issueCard(i, role)));
+    else shown.forEach((issue) => list.append(issueCard(issue, role)));
     if (count) count.textContent = shown.length === issues.length ? issues.length + ' issues' : shown.length + ' of ' + issues.length + ' issues';
   };
   let count = null;
   if (filters && issues.length > 1) {
-    const statuses = [...new Set(issues.map((i) => statusKey(i.status)))];
-    const depts = [...new Set(issues.map((i) => i.dept).filter(Boolean))];
-    const sel = (key, label, opts) => { const s = h('select', { class: 'select sm', onchange: (e) => { st.f[key] = e.target.value; draw(); } }, h('option', { value: '' }, label), opts.map(([v, t]) => h('option', { value: v }, t))); s.value = st.f[key]; return s; };
-    const q = h('input', { class: 'input sm', placeholder: 'Search by place, problem or #id', oninput: (e) => { st.f.q = e.target.value; draw(); } }); q.value = st.f.q;
-    count = h('span', { class: 'muted', style: { fontSize: '13px', alignSelf: 'center', marginLeft: 'auto' } });
-    m.append(h('div', { class: 'filters' }, h('div', { class: 'search' }, icon('search', 15), q),
-      depts.length > 1 ? sel('dept', 'All departments', depts.map((d) => [d, d])) : null,
-      sel('pri', 'All priorities', [1, 2, 3, 4].map((p) => [String(p), 'P' + p + ' · ' + PRI[p]])),
-      statuses.length > 1 ? sel('status', 'All statuses', statuses.map((s) => [s, issues.find((i) => statusKey(i.status) === s).status])) : null, count));
+    const statuses = [...new Set(issues.map((issue) => statusKey(issue.status)))];
+    const depts = [...new Set(issues.map((issue) => issue.dept).filter(Boolean))];
+    const makeSelect = (key, label, options) => { const select = el('select', { class: 'select sm', onchange: (event) => { state.filters[key] = event.target.value; draw(); } }, el('option', { value: '' }, label), options.map(([value, text]) => el('option', { value: value }, text))); select.value = state.filters[key]; return select; };
+    const searchInput = el('input', { class: 'input sm', placeholder: 'Search by place, problem or #id', oninput: (event) => { state.filters.q = event.target.value; draw(); } }); searchInput.value = state.filters.q;
+    count = el('span', { class: 'muted', style: { fontSize: '13px', alignSelf: 'center', marginLeft: 'auto' } });
+    container.append(el('div', { class: 'filters' }, el('div', { class: 'search' }, icon('search', 15), searchInput),
+      depts.length > 1 ? makeSelect('dept', 'All departments', depts.map((dept) => [dept, dept])) : null,
+      makeSelect('pri', 'All priorities', [1, 2, 3, 4].map((priority) => [String(priority), 'P' + priority + ' · ' + PRI[priority]])),
+      statuses.length > 1 ? makeSelect('status', 'All statuses', statuses.map((status) => [status, issues.find((issue) => statusKey(issue.status) === status).status])) : null, count));
   }
-  m.append(list); draw();
+  container.append(list); draw();
 }
 
-/* ---------- views ---------- */
-function viewReport(m) {
-  const ta = h('textarea', { placeholder: 'Describe the problem', 'aria-label': 'Describe the problem', oninput: (e) => { st.draft = e.target.value; } });
-  ta.value = st.draft;
-  ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) submit(); });
+function viewReport(container) {
+  const textarea = el('textarea', { placeholder: 'Describe the problem', 'aria-label': 'Describe the problem', oninput: (event) => { state.draft = event.target.value; } });
+  textarea.value = state.draft;
+  textarea.addEventListener('keydown', (event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) submit(); });
   const submit = () => guard(async () => {
-    if (!st.draft.trim()) throw new Error('Describe the problem first');
-    st.result = await api('POST', '/api/reports', { text: st.draft, token: Math.random().toString(36).slice(2) }); st.draft = ''; st.preview = null;
+    if (!state.draft.trim()) throw new Error('Describe the problem first');
+    state.result = await api('POST', '/api/reports', { text: state.draft, token: Math.random().toString(36).slice(2) }); state.draft = ''; state.preview = null;
   });
-  const left = h('div', { class: 'stack', style: { gap: '20px' } },
-    h('div', { class: 'panel composer' }, ta,
-      h('div', { class: 'composer-foot' }, h('span', { class: 'hint' }),
-        h('button', { class: 'btn', onclick: () => guard(async () => { if (!st.draft.trim()) throw new Error('Describe the problem first'); st.preview = await api('POST', '/api/triage-preview', { text: st.draft }); st.result = null; }) }, icon('eye', 15), 'Preview triage'),
-        h('button', { class: 'btn primary', onclick: submit }, icon('send', 15), 'Submit report'))));
+  const left = el('div', { class: 'stack', style: { gap: '20px' } },
+    el('div', { class: 'panel composer' }, textarea,
+      el('div', { class: 'composer-foot' }, el('span', { class: 'hint' }),
+        el('button', { class: 'btn', onclick: () => guard(async () => { if (!state.draft.trim()) throw new Error('Describe the problem first'); state.preview = await api('POST', '/api/triage-preview', { text: state.draft }); state.result = null; }) }, icon('eye', 15), 'Preview triage'),
+        el('button', { class: 'btn primary', onclick: submit }, icon('send', 15), 'Submit report'))));
 
-  if (st.preview) left.append(previewPanel(st.preview));
-  if (st.result) left.append(resultPanel(st.result));
+  if (state.preview) left.append(previewPanel(state.preview));
+  if (state.result) left.append(resultPanel(state.result));
 
   left.style.maxWidth = '760px'; left.style.margin = '0 auto';
-  m.append(left);
+  container.append(left);
 }
 
-function itemRow(x) {
-  return h('div', { class: 'preview-item' }, h('span', { class: 'pill P' + x.priority }, 'P' + x.priority),
-    h('div', { style: { flex: 1, minWidth: 0 } }, h('div', { style: { fontWeight: 600 } }, (x.type_label || x.type || 'Issue') + ' · ' + x.place)),
-    h('span', { class: 'pill dept' }, x.dept));
+function itemRow(item) {
+  return el('div', { class: 'preview-item' }, el('span', { class: 'pill P' + item.priority }, 'P' + item.priority),
+    el('div', { style: { flex: 1, minWidth: 0 } }, el('div', { style: { fontWeight: 600 } }, (item.type_label || item.type || 'Issue') + ' · ' + item.place)),
+    el('span', { class: 'pill dept' }, item.dept));
 }
-const clarText = (c) => typeof c === 'string' ? c : (c.message || c.question || JSON.stringify(c));
+const clarText = (clarification) => typeof clarification === 'string' ? clarification : (clarification.message || clarification.question || JSON.stringify(clarification));
 
-function previewPanel(p) {
-  const box = h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, icon('eye', 17), h('h3', {}, 'Triage preview'),
-    h('div', { class: 'spacer', style: { flex: 1 } }), h('button', { class: 'btn ghost sm', onclick: () => { st.preview = null; refresh(); } }, icon('x', 14))));
-  const b = h('div', { class: 'panel-pad stack' });
-  if (p.confidential) b.append(h('div', { class: 'alert info' }, icon('lock', 16), h('div', {}, 'This will be treated as a confidential welfare report.')));
-  if ((p.injection || []).length) b.append(h('div', { class: 'alert bad' }, icon('alert', 16), h('div', {}, 'Instruction-like text ignored')));
-  (p.items || []).forEach((x) => b.append(itemRow(x)));
-  (p.clarifications || []).forEach((c) => b.append(h('div', { class: 'alert warn' }, icon('msg', 16), h('div', {}, h('b', {}, 'Needs clarification: '), clarText(c)))));
-  if (!b.childNodes.length) b.append(h('div', { class: 'muted' }, 'No problem detected.'));
-  box.append(b); return box;
+function previewPanel(preview) {
+  const box = el('div', { class: 'panel' }, el('div', { class: 'panel-head' }, icon('eye', 17), el('h3', {}, 'Triage preview'),
+    el('div', { class: 'spacer', style: { flex: 1 } }), el('button', { class: 'btn ghost sm', onclick: () => { state.preview = null; refresh(); } }, icon('x', 14))));
+  const content = el('div', { class: 'panel-pad stack' });
+  if (preview.confidential) content.append(el('div', { class: 'alert info' }, icon('lock', 16), el('div', {}, 'This will be treated as a confidential welfare report.')));
+  if ((preview.injection || []).length) content.append(el('div', { class: 'alert bad' }, icon('alert', 16), el('div', {}, 'Instruction-like text ignored')));
+  (preview.items || []).forEach((item) => content.append(itemRow(item)));
+  (preview.clarifications || []).forEach((clarification) => content.append(el('div', { class: 'alert warn' }, icon('msg', 16), el('div', {}, el('b', {}, 'Needs clarification: '), clarText(clarification)))));
+  if (!content.childNodes.length) content.append(el('div', { class: 'muted' }, 'No problem detected.'));
+  box.append(content); return box;
 }
 
-function resultPanel(r) {
-  const out = h('div', { class: 'stack' }, h('div', { class: 'section-title', style: { margin: '6px 0 0' } }, h('h2', {}, 'Your report')));
-  if (r.injection) out.append(h('div', { class: 'alert bad' }, icon('alert', 16), h('div', {}, 'Instruction-like text ignored')));
-  if (!(r.results || []).length && r.message) out.append(h('div', { class: 'alert ' + (r.confidential ? 'info' : 'ok') }, icon(r.confidential ? 'lock' : 'check', 16), h('div', {}, r.message)));
-  (r.results || []).forEach((x) => {
-    if (x.kind === 'clarification') out.append(h('div', { class: 'alert warn' }, icon('msg', 16), h('div', {}, h('b', {}, 'We need a bit more detail. '), x.message)));
-    else { if (x.message) out.append(h('div', { class: 'alert ok' }, icon('check', 16), h('div', {}, x.message))); if (x.issue) out.append(issueCard(x.issue, 'student')); }
+function resultPanel(result) {
+  const out = el('div', { class: 'stack' }, el('div', { class: 'section-title', style: { margin: '6px 0 0' } }, el('h2', {}, 'Your report')));
+  if (result.injection) out.append(el('div', { class: 'alert bad' }, icon('alert', 16), el('div', {}, 'Instruction-like text ignored')));
+  if (!(result.results || []).length && result.message) out.append(el('div', { class: 'alert ' + (result.confidential ? 'info' : 'ok') }, icon(result.confidential ? 'lock' : 'check', 16), el('div', {}, result.message)));
+  (result.results || []).forEach((entry) => {
+    if (entry.kind === 'clarification') out.append(el('div', { class: 'alert warn' }, icon('msg', 16), el('div', {}, el('b', {}, 'We need a bit more detail. '), entry.message)));
+    else { if (entry.message) out.append(el('div', { class: 'alert ok' }, icon('check', 16), el('div', {}, entry.message))); if (entry.issue) out.append(issueCard(entry.issue, 'student')); }
   });
   return out;
 }
 
 function ring(score, label) {
-  const pct = Math.max(0, Math.min(100, score));
-  const col = '#111111';
-  return h('div', { class: 'ring', style: { background: `conic-gradient(${col} ${pct * 3.6}deg, #e8e8e8 0)` } }, h('span', {}, h('b', {}, score), h('small', {}, label)));
+  const percent = Math.max(0, Math.min(100, score));
+  const color = '#111111';
+  return el('div', { class: 'ring', style: { background: `conic-gradient(${color} ${percent * 3.6}deg, #e8e8e8 0)` } }, el('span', {}, el('b', {}, score), el('small', {}, label)));
 }
-async function viewTrust(m, uid, compact) {
-  const t = await api('GET', '/api/trust/' + uid);
-  const u = t.user;
-  const ledger = h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'When'), h('th', {}, 'Change'), h('th', {}, 'Reason'), h('th', {}, 'Issue'))),
-    h('tbody', {}, t.ledger.slice().reverse().map((e) => h('tr', {}, h('td', { style: { whiteSpace: 'nowrap' } }, fmtFull(e.ts)),
-      h('td', { class: e.delta > 0 ? 'delta-pos' : e.delta < 0 ? 'delta-neg' : 'num' }, (e.delta > 0 ? '+' : '') + e.delta), h('td', {}, e.reason), h('td', {}, e.issue ? '#' + e.issue : '—'))))));
+async function viewTrust(container, uid, compact) {
+  const trust = await api('GET', '/api/trust/' + uid);
+  const user = trust.user;
+  const ledger = el('div', { class: 'table-wrap' }, el('table', {}, el('thead', {}, el('tr', {}, el('th', {}, 'When'), el('th', {}, 'Change'), el('th', {}, 'Reason'), el('th', {}, 'Issue'))),
+    el('tbody', {}, trust.ledger.slice().reverse().map((entry) => el('tr', {}, el('td', { style: { whiteSpace: 'nowrap' } }, fmtFull(entry.ts)),
+      el('td', { class: entry.delta > 0 ? 'delta-pos' : entry.delta < 0 ? 'delta-neg' : 'num' }, (entry.delta > 0 ? '+' : '') + entry.delta), el('td', {}, entry.reason), el('td', {}, entry.issue ? '#' + entry.issue : '—'))))));
   if (compact) {
-    m.append(h('div', { class: 'panel', style: { marginBottom: '14px' } }, h('div', { class: 'panel-head' }, avatar(u, 30), h('h3', {}, cleanName(u.name)),
-      h('span', { class: 'sub' }, 'trust ' + u.trust)), ledger));
+    container.append(el('div', { class: 'panel', style: { marginBottom: '14px' } }, el('div', { class: 'panel-head' }, avatar(user, 30), el('h3', {}, cleanName(user.name)),
+      el('span', { class: 'sub' }, 'trust ' + user.trust)), ledger));
     return;
   }
-  m.append(h('div', { class: 'panel panel-pad' }, h('div', { class: 'trust-hero' }, ring(u.trust, 'trust score'),
-    h('div', { class: 'stack', style: { gap: '10px' } }, h('div', { style: { fontSize: '18px', fontWeight: 700 } }, cleanName(u.name)),
-      u.new ? h('div', {}, h('span', { class: 'pill' }, 'New account')) : null))));
-  m.append(h('div', { class: 'section-title' }, h('h2', {}, 'Ledger'), h('span', { class: 'muted' }, t.ledger.length + ' entries')), h('div', { class: 'panel' }, ledger));
+  container.append(el('div', { class: 'panel panel-pad' }, el('div', { class: 'trust-hero' }, ring(user.trust, 'trust score'),
+    el('div', { class: 'stack', style: { gap: '10px' } }, el('div', { style: { fontSize: '18px', fontWeight: 700 } }, cleanName(user.name)),
+      user.new ? el('div', {}, el('span', { class: 'pill' }, 'New account')) : null))));
+  container.append(el('div', { class: 'section-title' }, el('h2', {}, 'Ledger'), el('span', { class: 'muted' }, trust.ledger.length + ' entries')), el('div', { class: 'panel' }, ledger));
 }
 
-function stat(ic, color, k, v, s) {
-  return h('div', { class: 'stat' }, h('div', { class: 'k' }, h('span', { class: 'ico', style: { background: color + '1a', color } }, icon(ic, 15)), k), h('div', { class: 'v' }, v), s ? h('div', { class: 's' }, s) : null);
+function stat(iconName, color, label, value, note) {
+  return el('div', { class: 'stat' }, el('div', { class: 'k' }, el('span', { class: 'ico', style: { background: color + '1a', color } }, icon(iconName, 15)), label), el('div', { class: 'v' }, value), note ? el('div', { class: 's' }, note) : null);
 }
 
-async function viewDashboard(m, d) {
-  const sd = d.summary_data || {};
-  m.append(h('div', { class: 'stats' },
-    stat('inbox', '#111111', 'Active issues', sd.total_active_issues ?? d.issues.length),
-    stat('alert', '#111111', 'Safety hazards', sd.critical_safety_hazards ?? d.issues.filter((i) => i.priority === 1).length),
-    stat('lock', '#111111', 'Welfare cases', sd.confidential_welfare_reports ?? d.welfare.length),
-    stat('flag', '#111111', 'Security flags', sd.security_and_brigading_flags ?? d.flags.length)));
+async function viewDashboard(container, data) {
+  const summary = data.summary_data || {};
+  container.append(el('div', { class: 'stats' },
+    stat('inbox', '#111111', 'Active issues', summary.total_active_issues ?? data.issues.length),
+    stat('alert', '#111111', 'Safety hazards', summary.critical_safety_hazards ?? data.issues.filter((issue) => issue.priority === 1).length),
+    stat('lock', '#111111', 'Welfare cases', summary.confidential_welfare_reports ?? data.welfare.length),
+    stat('flag', '#111111', 'Security flags', summary.security_and_brigading_flags ?? data.flags.length)));
 
-  const rel = sd.department_reliability || [];
-  const hot = sd.campus_hotspots || [];
-  if (rel.length || d.flags.length) {
-    const cols = h('div', { class: 'grid2', style: { marginTop: '20px' } });
-    if (rel.length) cols.append(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h3', {}, 'Department reliability'), null),
-      h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Department'), h('th', {}, 'Resolved'), h('th', {}, 'Reopened'), h('th', {}, 'Reliability'))),
-        h('tbody', {}, rel.map((r) => h('tr', {}, h('td', { class: 'num' }, r.department), h('td', {}, r.total_resolved), h('td', {}, r.reopened),
-          h('td', {}, h('div', { class: 'row', style: { flexWrap: 'nowrap' } }, h('div', { class: 'bar', style: { flex: 1 } }, h('div', { style: { width: r.reliability_pct + '%', background: '#111111' } })), h('span', { class: 'num', style: { fontSize: '12px' } }, Math.round(r.reliability_pct) + '%'))))))))));
-    const side = h('div', { class: 'stack' });
-    if (hot.length) side.append(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h3', {}, 'Hotspots')),
-      h('div', { class: 'panel-pad stack', style: { gap: '8px' } }, hot.slice(0, 6).map((x) => h('div', { class: 'row', style: { justifyContent: 'space-between' } }, h('span', { class: 'row', style: { gap: '6px' } }, icon('pin', 14), x.place ?? String(x)), h('span', { class: 'pill' }, (x.issue_count ?? '') + ' issues'))))));
-    side.append(h('div', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h3', {}, 'Recent flags'), h('span', { class: 'sub' }, d.flags.length ? d.flags.length + ' total' : '')),
-      d.flags.length ? h('div', { class: 'panel-pad stack', style: { gap: '10px' } }, d.flags.slice(0, 8).map((f) => h('div', { class: 'row', style: { alignItems: 'flex-start', flexWrap: 'nowrap', fontSize: '13px' } },
-        h('span', { class: 'pill warn' }, f.kind), h('div', { style: { flex: 1 } }, h('div', {}, f.detail), h('div', { class: 'muted', style: { fontSize: '12px' } }, (/^\d+$/.test(String(f.issue)) ? '#' + f.issue + ' · ' : '') + ago(f.ts))))))
-        : h('div', { class: 'panel-pad muted' }, 'No flags. All clear.')));
-    cols.append(side); m.append(cols);
+  const reliability = summary.department_reliability || [];
+  const hotspots = summary.campus_hotspots || [];
+  if (reliability.length || data.flags.length) {
+    const columns = el('div', { class: 'grid2', style: { marginTop: '20px' } });
+    if (reliability.length) columns.append(el('div', { class: 'panel' }, el('div', { class: 'panel-head' }, el('h3', {}, 'Department reliability'), null),
+      el('div', { class: 'table-wrap' }, el('table', {}, el('thead', {}, el('tr', {}, el('th', {}, 'Department'), el('th', {}, 'Resolved'), el('th', {}, 'Reopened'), el('th', {}, 'Reliability'))),
+        el('tbody', {}, reliability.map((row) => el('tr', {}, el('td', { class: 'num' }, row.department), el('td', {}, row.total_resolved), el('td', {}, row.reopened),
+          el('td', {}, el('div', { class: 'row', style: { flexWrap: 'nowrap' } }, el('div', { class: 'bar', style: { flex: 1 } }, el('div', { style: { width: row.reliability_pct + '%', background: '#111111' } })), el('span', { class: 'num', style: { fontSize: '12px' } }, Math.round(row.reliability_pct) + '%'))))))))));
+    const side = el('div', { class: 'stack' });
+    if (hotspots.length) side.append(el('div', { class: 'panel' }, el('div', { class: 'panel-head' }, el('h3', {}, 'Hotspots')),
+      el('div', { class: 'panel-pad stack', style: { gap: '8px' } }, hotspots.slice(0, 6).map((spot) => el('div', { class: 'row', style: { justifyContent: 'space-between' } }, el('span', { class: 'row', style: { gap: '6px' } }, icon('pin', 14), spot.place ?? String(spot)), el('span', { class: 'pill' }, (spot.issue_count ?? '') + ' issues'))))));
+    side.append(el('div', { class: 'panel' }, el('div', { class: 'panel-head' }, el('h3', {}, 'Recent flags'), el('span', { class: 'sub' }, data.flags.length ? data.flags.length + ' total' : '')),
+      data.flags.length ? el('div', { class: 'panel-pad stack', style: { gap: '10px' } }, data.flags.slice(0, 8).map((flag) => el('div', { class: 'row', style: { alignItems: 'flex-start', flexWrap: 'nowrap', fontSize: '13px' } },
+        el('span', { class: 'pill warn' }, flag.kind), el('div', { style: { flex: 1 } }, el('div', {}, flag.detail), el('div', { class: 'muted', style: { fontSize: '12px' } }, (/^\d+$/.test(String(flag.issue)) ? '#' + flag.issue + ' · ' : '') + ago(flag.ts))))))
+        : el('div', { class: 'panel-pad muted' }, 'No flags. All clear.')));
+    columns.append(side); container.append(columns);
   }
-  m.append(h('div', { class: 'section-title' }, h('h2', {}, 'All public issues')));
-  issueList(m, d.issues, 'admin', { empty: ['inbox', 'No issues yet'] });
+  container.append(el('div', { class: 'section-title' }, el('h2', {}, 'All public issues')));
+  issueList(container, data.issues, 'admin', { empty: ['inbox', 'No issues yet'] });
 }
 
-async function viewStudents(m, d) {
-  const students = d.users.filter((u) => u.role === 'student');
-  m.append(h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Student'), h('th', {}, 'Trust'), h('th', {}, 'Account'))),
-    h('tbody', {}, students.map((u) => h('tr', {}, h('td', {}, h('div', { class: 'row', style: { flexWrap: 'nowrap' } }, avatar(u, 28), h('b', { style: { color: 'var(--text)' } }, cleanName(u.name)))),
-      h('td', {}, h('div', { class: 'row', style: { flexWrap: 'nowrap' } }, h('div', { class: 'bar', style: { width: '110px' } }, h('div', { style: { width: Math.min(100, u.trust) + '%' } })), h('span', { class: 'num' }, u.trust))),
-      h('td', {}, u.new ? h('span', { class: 'pill warn' }, 'New') : h('span', { class: 'pill good' }, 'Established')))))))));
-  m.append(h('div', { class: 'section-title' }, h('h2', {}, 'Recent ledgers')));
-  for (const u of students.slice(-3)) await viewTrust(m, u.id, true);
+async function viewStudents(container, data) {
+  const students = data.users.filter((student) => student.role === 'student');
+  container.append(el('div', { class: 'panel' }, el('div', { class: 'table-wrap' }, el('table', {}, el('thead', {}, el('tr', {}, el('th', {}, 'Student'), el('th', {}, 'Trust'), el('th', {}, 'Account'))),
+    el('tbody', {}, students.map((student) => el('tr', {}, el('td', {}, el('div', { class: 'row', style: { flexWrap: 'nowrap' } }, avatar(student, 28), el('b', { style: { color: 'var(--text)' } }, cleanName(student.name)))),
+      el('td', {}, el('div', { class: 'row', style: { flexWrap: 'nowrap' } }, el('div', { class: 'bar', style: { width: '110px' } }, el('div', { style: { width: Math.min(100, student.trust) + '%' } })), el('span', { class: 'num' }, student.trust))),
+      el('td', {}, student.new ? el('span', { class: 'pill warn' }, 'New') : el('span', { class: 'pill good' }, 'Established')))))))));
+  container.append(el('div', { class: 'section-title' }, el('h2', {}, 'Recent ledgers')));
+  for (const student of students.slice(-3)) await viewTrust(container, student.id, true);
 }
 
-async function viewAudit(m) {
-  const a = await api('GET', '/api/audit');
-  if (!a.audit.length) { m.append(emptyState('file', 'No privileged actions yet')); return; }
-  m.append(h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'When'), h('th', {}, 'Actor'), h('th', {}, 'Action'), h('th', {}, 'Target'), h('th', {}, 'Detail'))),
-    h('tbody', {}, a.audit.map((x) => h('tr', {}, h('td', { style: { whiteSpace: 'nowrap' } }, fmtFull(x.ts)), h('td', { class: 'num' }, x.actor), h('td', {}, h('span', { class: 'pill' + (/reveal/i.test(x.action) ? ' bad' : '') }, x.action)),
-      h('td', { style: { whiteSpace: 'nowrap' } }, !x.target ? '—' : /^\d+$/.test(String(x.target)) ? '#' + x.target : x.target), h('td', {}, x.detail))))))));
+async function viewAudit(container) {
+  const result = await api('GET', '/api/audit');
+  if (!result.audit.length) { container.append(emptyState('file', 'No privileged actions yet')); return; }
+  container.append(el('div', { class: 'panel' }, el('div', { class: 'table-wrap' }, el('table', {}, el('thead', {}, el('tr', {}, el('th', {}, 'When'), el('th', {}, 'Actor'), el('th', {}, 'Action'), el('th', {}, 'Target'), el('th', {}, 'Detail'))),
+    el('tbody', {}, result.audit.map((entry) => el('tr', {}, el('td', { style: { whiteSpace: 'nowrap' } }, fmtFull(entry.ts)), el('td', { class: 'num' }, entry.actor), el('td', {}, el('span', { class: 'pill' + (/reveal/i.test(entry.action) ? ' bad' : '') }, entry.action)),
+      el('td', { style: { whiteSpace: 'nowrap' } }, !entry.target ? '—' : /^\d+$/.test(String(entry.target)) ? '#' + entry.target : entry.target), el('td', {}, entry.detail))))))));
 }
 
-async function viewTests(m) {
-  const sc = (await api('GET', '/api/attack-test/scenarios')).scenarios;
-  const res = st.tests ? Object.fromEntries(st.tests.results.map((r) => [r.id, r])) : {};
-  const run = async () => {
-    if (!await modal('Run the attack suite?', 'The suite resets all demo data before checking each scenario. Anything you created will be lost.', { ok: 'Run ' + sc.length + ' tests', danger: true })) return;
-    st.testsRunning = true; refresh();
-    try { st.tests = await api('POST', '/api/attack-test/run'); toast(st.tests.passed + ' of ' + st.tests.total + ' passed', st.tests.failed > 0); }
-    catch (e) { toast(e.message, true); }
-    st.testsRunning = false; await loadUsers(); refresh();
-  };
-  const head = h('div', { class: 'row', style: { marginBottom: '16px' } });
-  if (st.tests) head.append(h('div', { class: 'stats', style: { flex: 1 } },
-    stat('check', '#111111', 'Passed', st.tests.passed + ' / ' + st.tests.total),
-    stat('x', '#111111', 'Failed', st.tests.failed)));
-  else head.append(h('div', { style: { flex: 1 } }));
-  head.append(h('button', { class: 'btn primary', disabled: st.testsRunning ? 'disabled' : null, onclick: run }, icon('play', 14), st.testsRunning ? 'Running…' : st.tests ? 'Run again' : 'Run all tests'));
-  m.append(head);
-  m.append(h('div', { class: 'panel' }, sc.map((s) => {
-    const r = res[s.id]; const cls = r ? (r.status === 'PASS' ? 'pass' : 'fail') : 'idle';
-    return h('div', { class: 'test-row' }, h('div', { class: 'test-ico ' + cls }, icon(r ? (r.status === 'PASS' ? 'check' : 'x') : 'clock', 14)),
-      h('div', {}, h('div', { class: 'row' }, h('b', {}, s.id + '. ' + s.title), h('span', { class: 'pill' }, s.category)),
-        s.input ? h('div', { style: { marginTop: '4px', fontSize: '13px' } }, h('span', { class: 'muted' }, 'Input '), h('span', { class: 'code' }, s.input)) : null,
-        null),
-      r ? h('span', { class: 'pill ' + (r.status === 'PASS' ? 'good' : 'bad') }, r.status) : h('span', { class: 'pill' }, 'Not run'));
-  })));
-}
-
-async function viewHealth(m) {
-  const x = await api('GET', '/api/metrics');
-  const up = x.uptime_seconds; const upStr = up > 3600 ? (up / 3600).toFixed(1) + ' h' : up > 60 ? Math.round(up / 60) + ' min' : Math.round(up) + ' s';
-  m.append(h('div', { class: 'stats' },
-    stat('activity', '#111111', 'Uptime', upStr),
-    stat('inbox', '#111111', 'Reports processed', x.reports_processed),
-    stat('users', '#111111', 'Duplicates merged', x.duplicates_merged),
-    stat('shield', '#111111', 'Injections blocked', x.injections_blocked),
-    stat('msg', '#111111', 'Clarifications asked', x.clarifications_issued),
-    stat('lock', '#111111', 'Confidential routed', x.confidential_routed),
-    stat('grid', '#111111', 'Issues in database', x.total_issues_in_db),
-    stat('check', '#111111', 'Votes recorded', x.total_votes_recorded)));
-  const ok = (v) => /ONLINE|HEALTHY|ACTIVE/i.test(String(v));
-  m.append(h('div', { class: 'section-title' }, h('h2', {}, 'Components')), h('div', { class: 'panel' }, h('div', { class: 'table-wrap' }, h('table', {}, h('tbody', {},
-    [['Rules engine', x.rules_engine_status], ['LLM circuit breaker', x.circuit_breaker], ['SQLite WAL mode', x.sqlite_wal_mode]].map(([k, v]) => h('tr', {}, h('td', { class: 'num' }, k), h('td', {}, v), h('td', { style: { textAlign: 'right' } }, h('span', { class: 'pill ' + (ok(v) ? 'good' : 'warn') }, h('span', { class: 'dot' }), ok(v) ? 'Operational' : 'Check')))))))));
-}
-
-/* ---------- render loop ---------- */
 async function render() {
-  const role = meUser().role; const m = $('#main');
-  const a = document.activeElement;
-  if (st.autorefresh && a && ['INPUT', 'TEXTAREA'].includes(a.tagName)) return;
-  if (st.autorefresh && (document.querySelector('.modal-bg') || document.querySelector('.pop'))) return;
-  if (st.autorefresh && ['Report', 'Attack tests'].includes(st.tab)) return;
+  const role = meUser().role; const main = $('#main');
+  const focused = document.activeElement;
+  if (state.autorefresh && focused && ['INPUT', 'TEXTAREA'].includes(focused.tagName)) return;
+  if (state.autorefresh && (document.querySelector('.modal-bg') || document.querySelector('.pop'))) return;
+  if (state.autorefresh && state.tab === 'Report') return;
   const frag = document.createElement('div');
-  st.recording = [];
+  state.recording = [];
   try {
     if (role === 'student') {
-      if (st.tab === 'Report') viewReport(frag);
-      else if (st.tab === 'My issues') issueList(frag, (await api('GET', '/api/my/issues')).issues, 'student', { empty: ['inbox', 'You have not reported or joined anything yet'] });
-      else if (st.tab === 'Board') issueList(frag, (await api('GET', '/api/board')).issues, 'student', { empty: ['board', 'The board is empty'] });
-      else if (st.tab === 'My trust') await viewTrust(frag, st.me);
+      if (state.tab === 'Report') viewReport(frag);
+      else if (state.tab === 'My issues') issueList(frag, (await api('GET', '/api/my/issues')).issues, 'student', { empty: ['inbox', 'You have not reported or joined anything yet'] });
+      else if (state.tab === 'Board') issueList(frag, (await api('GET', '/api/board')).issues, 'student', { empty: ['board', 'The board is empty'] });
+      else if (state.tab === 'My trust') await viewTrust(frag, state.me);
     } else if (role === 'staff') {
       issueList(frag, (await api('GET', '/api/staff/queue')).issues, 'staff', { empty: ['check', 'Queue is clear'] });
     } else if (role === 'admin') {
-      if (st.tab === 'Attack tests') await viewTests(frag);
-      else if (st.tab === 'System health') await viewHealth(frag);
-      else if (st.tab === 'Audit log') await viewAudit(frag);
+      if (state.tab === 'Audit log') await viewAudit(frag);
       else {
-        const d = await api('GET', '/api/admin/dashboard');
-        if (st.tab === 'Dashboard') await viewDashboard(frag, d);
-        else if (st.tab === 'Welfare') {
-          issueList(frag, d.welfare, 'admin', { empty: ['lock', 'No confidential cases'] });
-        } else if (st.tab === 'Students & trust') await viewStudents(frag, d);
+        const data = await api('GET', '/api/admin/dashboard');
+        if (state.tab === 'Dashboard') await viewDashboard(frag, data);
+        else if (state.tab === 'Welfare') {
+          issueList(frag, data.welfare, 'admin', { empty: ['lock', 'No confidential cases'] });
+        } else if (state.tab === 'Students & trust') await viewStudents(frag, data);
       }
     }
-  } catch (e) {
-    frag.innerHTML = ''; frag.append(h('div', { class: 'alert bad' }, icon('alert', 16), h('div', {}, e.message)));
-    if (e.status === 401) st.me = st.users[0].id;
+  } catch (error) {
+    frag.innerHTML = ''; frag.append(el('div', { class: 'alert bad' }, icon('alert', 16), el('div', {}, error.message)));
+    if (error.status === 401) state.me = state.users[0].id;
   }
-  const key = st.me + '|' + st.tab + '|' + st.recording.join('');
-  st.recording = null;
-  if (st.autorefresh && key === st.lastKey) return; // nothing changed: keep DOM (and scroll, inputs) as-is
-  st.lastKey = key;
-  m.innerHTML = ''; m.append(...frag.childNodes);
+  const key = state.me + '|' + state.tab + '|' + state.recording.join('');
+  state.recording = null;
+  if (state.autorefresh && key === state.lastKey) return; 
+  state.lastKey = key;
+  main.innerHTML = ''; main.append(...frag.childNodes);
 }
 
 async function refresh() {
-  if (st.busy) return; st.busy = true;
+  if (state.busy) return; state.busy = true;
   try { await loadUsers(); renderSide(); renderTop(); await render(); }
-  catch (e) { const m = $('#main'); m.innerHTML = ''; m.append(h('div', { class: 'alert bad' }, icon('alert', 16), h('div', {}, h('b', {}, 'Cannot reach the ReportFix server. '), e.message))); }
-  st.busy = false;
+  catch (error) { const main = $('#main'); main.innerHTML = ''; main.append(el('div', { class: 'alert bad' }, icon('alert', 16), el('div', {}, el('b', {}, 'Cannot reach the ReportFix server. '), error.message))); }
+  state.busy = false;
 }
 setInterval(() => {
   if (document.hidden) return;
-  st.autorefresh = true; refresh().finally(() => { st.autorefresh = false; });
+  state.autorefresh = true; refresh().finally(() => { state.autorefresh = false; });
 }, 4000);
 refresh();

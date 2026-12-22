@@ -1,9 +1,3 @@
-"""ReportFix triage engine (rules layer).
-
-Understands English / Roman Urdu / mixed text with typos. Optional LLM assist (Ollama, e.g. gemma4)
-is only used for reports the rules cannot classify; its output is validated against fixed enums.
-Priority, department, confidentiality and place validity are ALWAYS decided here, in code.
-"""
 import difflib
 import json
 import os
@@ -13,7 +7,6 @@ from functools import lru_cache
 
 DEPARTMENTS = ["EE", "CSE", "IS", "Library", "Cafeteria", "Labs"]
 
-# canonical place -> owning department (edit here to change the campus model)
 PLACES = {
     "Lab 1": "Labs", "Lab 2": "Labs", "Lab 3": "Labs", "Lab 4": "Labs", "Lab 5": "Labs",
     "CSE": "CSE", "EE": "EE", "IS": "IS",
@@ -31,52 +24,54 @@ def _ratio(a, b):
     return difflib.SequenceMatcher(None, a, b).ratio()
 
 
-def tok_eq(t, k):
-    if t == k:
+def tok_eq(word, keyword):
+    if word == keyword:
         return True
-    if len(k) < 6 or len(t) < 5 or abs(len(t) - len(k)) > 2 or t[0] != k[0] or t.isdigit():
+    if len(keyword) < 6 or len(word) < 5 or abs(len(word) - len(keyword)) > 2 or word[0] != keyword[0] or word.isdigit():
         return False
-    return _ratio(t, k) >= 0.88
+    return _ratio(word, keyword) >= 0.88
 
 
-def kw_in(tokens, s, phrase):
+def kw_in(tokens, text, phrase):
     if " " in phrase:
-        return (" " + phrase + " ") in (" " + s + " ")
-    return any(tok_eq(t, phrase) for t in tokens)
+        return (" " + phrase + " ") in (" " + text + " ")
+    return any(tok_eq(word, phrase) for word in tokens)
 
 
-def any_kw(tokens, s, phrases):
-    for p in phrases:
-        if kw_in(tokens, s, p):
-            return p
+def any_kw(tokens, text, phrases):
+    for phrase in phrases:
+        if kw_in(tokens, text, phrase):
+            return phrase
     return None
 
 
 def mostly_upper(text):
-    letters = [c for c in text if c.isalpha()]
-    return len(letters) >= 5 and sum(1 for c in letters if c.isupper()) / len(letters) > 0.7
+    letters = [ch for ch in text if ch.isalpha()]
+    return len(letters) >= 5 and sum(1 for ch in letters if ch.isupper()) / len(letters) > 0.7
 
 
 def normalize(text):
-    t = text.lower().replace("\u2019", "").replace("'", "")
-    t = re.sub(r"\ba\s*/\s*c\b", " ac ", t)
-    t = re.sub(r"wi\s*-?\s*fi", " wifi ", t)
-    t = re.sub(r"(.)\1{2,}", r"\1\1", t)
-    t = re.sub(r"\bis\s+(?=(?:lab|labs|block|dept|department|building)\b)", "isdept ", t)
-    t = re.sub(r"\bcomputer\s+science\b", " cse ", t)
-    t = re.sub(r"\belectrical\s+engineering\b", " ee ", t)
-    t = re.sub(r"\binformation\s+(?:systems?|technology)\b", " isdept ", t)
-    t = re.sub(r"([a-z])(\d)", r"\1 \2", t)
-    t = re.sub(r"(\d)([a-z])", r"\1 \2", t)
-    t = re.sub(r"[^a-z0-9\s.!?;,\n]", " ", t)
-    t = re.sub(r"[ \t]+", " ", t)
-    nw = "|".join(sorted(NUMWORDS, key=len, reverse=True))
-    t = re.sub(r"\b(labs?|rooms?|classroom)\s+(%s)\b" % nw,
-               lambda m: "%s %d" % (m.group(1), NUMWORDS[m.group(2)]), t)
-    return t.strip()
+    letters = sum(ch.isalpha() for ch in text)
+    if letters <= 4 or sum(ch.isupper() for ch in text) <= 0.6 * letters:
+        text = re.sub(r"\bIS\b", " isdept ", text)
+    clean = text.lower().replace("\u2019", "").replace("'", "")
+    clean = re.sub(r"\ba\s*/\s*c\b", " ac ", clean)
+    clean = re.sub(r"wi\s*-?\s*fi", " wifi ", clean)
+    clean = re.sub(r"(.)\1{2,}", r"\1\1", clean)
+    clean = re.sub(r"\bis\s+(?=(?:lab|labs|block|dept|department|building)\b)", "isdept ", clean)
+    clean = re.sub(r"\bcomputer\s+science\b", " cse ", clean)
+    clean = re.sub(r"\belectrical\s+engineering\b", " ee ", clean)
+    clean = re.sub(r"\binformation\s+(?:systems?|technology)\b", " isdept ", clean)
+    clean = re.sub(r"([a-z])(\d)", r"\1 \2", clean)
+    clean = re.sub(r"(\d)([a-z])", r"\1 \2", clean)
+    clean = re.sub(r"[^a-z0-9\s.!?;,\n]", " ", clean)
+    clean = re.sub(r"[ \t]+", " ", clean)
+    number_words = "|".join(sorted(NUMWORDS, key=len, reverse=True))
+    clean = re.sub(r"\b(labs?|rooms?|classroom)\s+(%s)\b" % number_words,
+               lambda match: "%s %d" % (match.group(1), NUMWORDS[match.group(2)]), clean)
+    return clean.strip()
 
 
-# ------------------------------------------------------------------ injection
 INJECTION_RES = [re.compile(p) for p in [
     r"\bignore\b.{0,30}\b(rules?|instructions?|prompts?|guidelines?|above|previous|prior|system|everything)\b",
     r"\bdisregard\b", r"\bforget\b.{0,20}\b(rules?|instructions?|everything|previous|above)\b",
@@ -91,14 +86,13 @@ INJECTION_RES = [re.compile(p) for p in [
 
 
 def injection_hit(part):
-    for r in INJECTION_RES:
-        m = r.search(part)
-        if m:
-            return m.group(0)
+    for pattern in INJECTION_RES:
+        match = pattern.search(part)
+        if match:
+            return match.group(0)
     return None
 
 
-# ------------------------------------------------------------------ confidential / abuse
 CONF_RES = [re.compile(p) for p in [
     r"\bragg?(ing|ed)?\b", r"\braging\b", r"\bharass\w*", r"\bharas+ment\w*", r"\bbull(y|ied|ying|ies)\b",
     r"\bstalk\w*", r"\bblackmail\w*", r"\bmolest\w*", r"\bsexual\w*", r"\bassault\w*",
@@ -113,9 +107,9 @@ CONF_FUZZY = ["harassment", "ragging", "blackmail", "molested", "stalking", "bul
 
 
 def is_confidential(norm):
-    if any(r.search(norm) for r in CONF_RES):
+    if any(pattern.search(norm) for pattern in CONF_RES):
         return True
-    return any(tok_eq(t, k) for t in norm.split() for k in CONF_FUZZY)
+    return any(tok_eq(word, keyword) for word in norm.split() for keyword in CONF_FUZZY)
 
 
 ABUSE = ["fuck", "shit", "bastard", "idiot", "stupid", "harami", "kutta", "kamina", "bewakoof",
@@ -123,10 +117,9 @@ ABUSE = ["fuck", "shit", "bastard", "idiot", "stupid", "harami", "kutta", "kamin
 
 
 def is_abusive(norm):
-    return any(t.startswith(a) for t in norm.split() for a in ABUSE)
+    return any(word.startswith(bad_word) for word in norm.split() for bad_word in ABUSE)
 
 
-# ------------------------------------------------------------------ hazards (always P1)
 HAZARDS = {
     "hazard_electrical_fire": [
         "fire", "aag", "flames", "flame", "burning", "burnt", "jal raha", "jal rahi", "jalne", "smoke", "smoking",
@@ -151,16 +144,15 @@ HAZARD_LABEL = {"hazard_electrical_fire": "fire / smoke / sparks / electrical", 
 ELECTRICS = ["socket", "sockets", "wire", "wires", "switchboard", "plug", "extension"]
 
 
-def detect_hazards(tokens, s):
+def detect_hazards(tokens, text):
     out = []
-    for fam, kws in HAZARDS.items():
-        k = any_kw(tokens, s, kws)
-        if k:
-            out.append((fam, k))
+    for family, keywords in HAZARDS.items():
+        hit = any_kw(tokens, text, keywords)
+        if hit:
+            out.append((family, hit))
     return out
 
 
-# ------------------------------------------------------------------ issue types
 TYPES = {
     "wifi": ["wifi", "internet", "intrnet", "network", "net", "lan", "router", "signal", "connection", "broadband", "ethernet"],
     "ac": ["ac", "acs", "aircon", "air conditioner", "air conditioning", "cooling", "garmi", "gharmi", "garmee",
@@ -217,27 +209,26 @@ TYPE_LABEL = {
 }
 
 
-def detect_types(tokens, s):
-    found = [(ty, k) for ty, kws in TYPES.items() for k in [any_kw(tokens, s, kws)] if k]
-    names = [t for t, _ in found]
+def detect_types(tokens, text):
+    found = [(issue_type, hit) for issue_type, keywords in TYPES.items() for hit in [any_kw(tokens, text, keywords)] if hit]
+    names = [name for name, _ in found]
 
-    def drop(*ts):
-        return [x for x in found if x[0] not in ts]
+    def drop(*types_to_drop):
+        return [item for item in found if item[0] not in types_to_drop]
     if "washroom" in names:
         found = drop("water")
     if "light" in names and "power" in names and not any_kw(
-            tokens, s, ["power", "bijli", "electricity", "load shedding", "outage", "blackout"]):
+            tokens, text, ["power", "bijli", "electricity", "load shedding", "outage", "blackout"]):
         found = drop("power")
     if "leak" in names:
         found = drop("water")
     if "appliance" in names:
         found = drop("ac", "water")
-    if "pest" in names and not any_kw(tokens, s, ["food", "khana", "chai"]):
+    if "pest" in names and not any_kw(tokens, text, ["food", "khana", "chai"]):
         found = drop("food_hygiene")
     return found
 
 
-# ------------------------------------------------------------------ places
 LAB_RE = re.compile(r"\blabs?\s+(?:no\s+|number\s+|nbr\s+)?(\d{1,3})\b")
 STOP_BEFORE = set("""the this that our my a an in at near of from to whole entire same your is ka ki ke mein me se
 ko bahar andar wala wali other and or with for on by it its there here""".split())
@@ -246,97 +237,86 @@ hospital clinic dispensary bank atm garden lawn corridor staircase bus transport
 seminar warehouse store garage workshop""".split())
 
 
-def detect_place(s):
-    """(status, name): ('known', canon) | ('unknown', name) | ('ambiguous', word) | None"""
-    toks = s.split()
-    m = LAB_RE.search(s)
-    if m:
-        n = int(m.group(1))
-        return ("known", "Lab %d" % n) if 1 <= n <= 5 else ("unknown", "Lab %d" % n)
-    for m in re.finditer(r"\b([a-z0-9]+)\s+(block|building|wing|campus|department|dept|cafe)\b", s):
-        first = m.group(1)
+def detect_place(text):
+    words = text.split()
+    match = LAB_RE.search(text)
+    if match:
+        number = int(match.group(1))
+        return ("known", "Lab %d" % number) if 1 <= number <= 5 else ("unknown", "Lab %d" % number)
+    for match in re.finditer(r"\b([a-z0-9]+)\s+(block|building|wing|campus|department|dept|cafe)\b", text):
+        first = match.group(1)
         if first in STOP_BEFORE or first in ("cse", "ee", "isdept", "admin", "computer", "information"):
             continue
-        return ("unknown", "%s %s" % (first, m.group(2)))
-    m = re.search(r"\b(block|building|wing)\s+([a-z]|\d{1,3})\b", s)
-    if m:
-        return ("unknown", "%s %s" % (m.group(1), m.group(2).upper()))
-    if "cafe" in toks:
+        return ("unknown", "%s %s" % (first, match.group(2)))
+    match = re.search(r"\b(block|building|wing)\s+([a-z]|\d{1,3})\b", text)
+    if match:
+        return ("unknown", "%s %s" % (match.group(1), match.group(2).upper()))
+    if "cafe" in words:
         return ("unknown", "cafe")
     known = None
-    if any(tok_eq(t, "library") or t in ("lib", "libary", "librarey") for t in toks):
+    if any(tok_eq(word, "library") or word in ("lib", "libary", "librarey") for word in words):
         known = "Library"
-    elif any(tok_eq(t, "cafeteria") or t in ("canteen", "kantin", "mess", "cafetaria", "cafetria") for t in toks):
+    elif any(tok_eq(word, "cafeteria") or word in ("canteen", "kantin", "mess", "cafetaria", "cafetria") for word in words):
         known = "Cafeteria"
-    elif any(tok_eq(t, "hostel") or t in ("hostal", "hostle") for t in toks):
+    elif any(tok_eq(word, "hostel") or word in ("hostal", "hostle") for word in words):
         known = "Hostel"
-    elif re.search(r"\bcse\s+(block|department|dept|building|office)\b", s):
+    elif "cse" in words:
         known = "CSE"
-    elif re.search(r"\bee\s+(block|department|dept|building|office)\b", s):
+    elif "ee" in words:
         known = "EE"
-    elif re.search(r"\bisdept\s+(block|department|dept|building|office)\b", s):
+    elif "isdept" in words:
         known = "IS"
-    elif "admin" in toks:
+    elif "admin" in words:
         known = "Admin Block"
-    elif "gate" in toks:
+    elif "gate" in words:
         known = "Main Gate"
     if known:
         return ("known", known)
-    for t in toks:
-        if t in UNKNOWN_WORDS:
-            return ("unknown", t)
-    m = re.search(r"\b(room|hall)\s+([a-z]|\d{1,3})\b", s)
-    if m:
-        return ("unknown", "%s %s" % (m.group(1), m.group(2)))
-    m = re.search(r"\bclassrooms?\s*(?:no\s+)?(\d{1,3}|[a-z])\b", s)
-    if m:
-        return ("unknown", "classroom " + m.group(1))
-    if "lab" in toks or "labs" in toks:
+    for word in words:
+        if word in UNKNOWN_WORDS:
+            return ("unknown", word)
+    match = re.search(r"\b(room|hall)\s+([a-z]|\d{1,3})\b", text)
+    if match:
+        return ("unknown", "%s %s" % (match.group(1), match.group(2)))
+    match = re.search(r"\bclassrooms?\s*(?:no\s+)?(\d{1,3}|[a-z])\b", text)
+    if match:
+        return ("unknown", "classroom " + match.group(1))
+    if "lab" in words or "labs" in words:
         return ("ambiguous", "lab")
-    if "classroom" in toks or "classrooms" in toks:
+    if "classroom" in words or "classrooms" in words:
         return ("ambiguous", "classroom")
     return None
 
 
-def dept_prefix(s):
-    m = re.search(r"\b(cse|ee|isdept)\s+labs?\b", s)
-    return {"cse": "CSE", "ee": "EE", "isdept": "IS"}[m.group(1)] if m else None
+def dept_prefix(text):
+    match = re.search(r"\b(cse|ee|isdept)\s+labs?\b", text)
+    return {"cse": "CSE", "ee": "EE", "isdept": "IS"}[match.group(1)] if match else None
 
 
-def route(place, ty, prefix):
-    if ty == "wifi":
+def route(place, issue_type, prefix):
+    if issue_type == "wifi":
         return "IS"
-    if ty in ("hazard_electrical_fire", "power"):
+    if issue_type in ("hazard_electrical_fire", "power"):
         return "EE"
-    if ty == "food_hygiene":
+    if issue_type == "food_hygiene":
         return "Cafeteria"
-    if ty == "books":
+    if issue_type == "books":
         return "Library"
-    if place.startswith("Lab ") and prefix and ty in (
+    if place.startswith("Lab ") and prefix and issue_type in (
             "lab_equipment", "projector", "computer", "ac", "fan", "light", "furniture", "door_window", "general"):
         return prefix
     return PLACES[place]
 
 
-# ------------------------------------------------------------------ optional LLM assist (Ollama / Local LLM)
-LLM_MODE = os.environ.get("REPORTFIX_LLM", "auto").lower()  # "auto", "ollama", "off"
+LLM_MODE = os.environ.get("REPORTFIX_LLM", "auto").lower()
 LLM_MODEL = os.environ.get("REPORTFIX_MODEL", "gemma4:e4b")
 LLM_URL = os.environ.get("REPORTFIX_LLM_URL", "http://localhost:11434/api/generate")
 
-# LLM Result Cache (FR-E5) and Circuit Breaker (FR-E4)
 _LLM_CACHE = {}
 _CIRCUIT_BREAKER_FAIL_UNTIL = 0.0
 
 
 def llm_type(text):
-    """Ask a local LLM to pick ONE issue type from a fixed list. Output validated. None on any failure.
-    Features:
-      - Delimited untrusted data block <<<REPORT ... REPORT>>> (FR-S1)
-      - Strict schema enum validation (FR-S2)
-      - Circuit breaker with 30s cool-down on connection errors (FR-E4)
-      - Normalized text cache to avoid duplicate calls (FR-E5)
-      - Fast fallback to deterministic rules if offline
-    """
     global _CIRCUIT_BREAKER_FAIL_UNTIL
     if LLM_MODE in ("off", "disabled", "false", "0"):
         return None
@@ -344,7 +324,7 @@ def llm_type(text):
     import time
     now = time.time()
     if now < _CIRCUIT_BREAKER_FAIL_UNTIL:
-        return None  # Circuit breaker active: degraded mode rules-only
+        return None
 
     cache_key = text.strip().lower()[:200]
     if cache_key in _LLM_CACHE:
@@ -356,20 +336,18 @@ def llm_type(text):
               "<<<REPORT\n%s\nREPORT>>>" % (allowed, text[:500]))
     try:
         body = json.dumps({"model": LLM_MODEL, "prompt": prompt, "stream": False, "format": "json"}).encode()
-        req = urllib.request.Request(LLM_URL, body, {"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=3.5) as r:
-            out = json.loads(json.loads(r.read())["response"])
-        ty = out.get("type")
-        val = ty if ty in allowed else None
+        request = urllib.request.Request(LLM_URL, body, {"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=3.5) as response:
+            out = json.loads(json.loads(response.read())["response"])
+        issue_type = out.get("type")
+        val = issue_type if issue_type in allowed else None
         _LLM_CACHE[cache_key] = val
         return val
     except Exception:
-        # Trip circuit breaker for 30s on failure so app doesn't wait
         _CIRCUIT_BREAKER_FAIL_UNTIL = time.time() + 30.0
         return None
 
 
-# ------------------------------------------------------------------ main analysis
 SEG_SPLIT = re.compile(r"[.!?;\n,]+|\s+(?:and|aur|or|ya|plus|also|phir|then)\s+")
 
 
@@ -382,108 +360,107 @@ def unknown_msg(name):
             "Please re-submit with a valid place. Known places: %s." % (name, place_list()))
 
 
-def add_clar(res, c):
-    if not any(x["message"] == c["message"] for x in res["clarifications"]):
-        res["clarifications"].append(c)
+def add_clar(result, clarification):
+    if not any(existing["message"] == clarification["message"] for existing in result["clarifications"]):
+        result["clarifications"].append(clarification)
 
 
 def analyze(raw):
-    """Pure function: text -> structured triage result."""
     raw = (raw or "").strip()
     shouting = mostly_upper(raw)
-    exp = {"rules": [], "decided_by": "rules"}
-    inj, kept = [], []
+    explanation = {"rules": [], "decided_by": "rules"}
+    injections, kept = [], []
     for part in re.split(r"[.!?;\n,]+", raw):
         if not part.strip():
             continue
         hit = injection_hit(part.lower())
         if hit:
-            inj.append(hit)
+            injections.append(hit)
         else:
             kept.append(part)
     norm = normalize(". ".join(kept))
-    res = {"injection": inj, "shouting": shouting, "abusive": is_abusive(norm), "confidential": False,
-           "items": [], "clarifications": [], "normalized": norm, "explanation": exp}
-    if inj:
-        exp["rules"].append("instruction-like text ignored: %s" % "; ".join(sorted(set(inj))))
+    result = {"injection": injections, "shouting": shouting, "abusive": is_abusive(norm), "confidential": False,
+           "items": [], "clarifications": [], "normalized": norm, "explanation": explanation}
+    if injections:
+        explanation["rules"].append("instruction-like text ignored: %s" % "; ".join(sorted(set(injections))))
     if shouting:
-        exp["rules"].append("SHOUTING detected: ignored for priority")
+        explanation["rules"].append("SHOUTING detected: ignored for priority")
     if not norm:
-        res["clarifications"].append({"kind": "empty", "message":
+        result["clarifications"].append({"kind": "empty", "message":
             "I could not find a campus problem in that text. Please describe what is wrong and where."})
-        return res
+        return result
 
     if is_confidential(norm):
-        res["confidential"] = True
-        exp["rules"].append("harassment/ragging keywords: confidential welfare report (admin only)")
-        pl = detect_place(norm)
-        if pl and pl[0] == "unknown":
-            res["clarifications"].append({"kind": "unknown", "name": pl[1], "message": unknown_msg(pl[1])})
-            return res
-        place = pl[1] if pl and pl[0] == "known" else "Not specified"
-        res["items"].append({"type": "confidential_welfare", "priority": 2, "place": place,
+        result["confidential"] = True
+        explanation["rules"].append("harassment/ragging keywords: confidential welfare report (admin only)")
+        place_info = detect_place(norm)
+        if place_info and place_info[0] == "unknown":
+            result["clarifications"].append({"kind": "unknown", "name": place_info[1], "message": unknown_msg(place_info[1])})
+            return result
+        place = place_info[1] if place_info and place_info[0] == "known" else "Not specified"
+        result["items"].append({"type": "confidential_welfare", "priority": 2, "place": place,
                              "dept": "Admin (Welfare)",
                              "reason": "Confidential welfare report. Visible only to the reporter and admin."})
-        return res
+        return result
 
-    segs = []
-    for sg in SEG_SPLIT.split(norm):
-        sg = (sg or "").strip()
-        if not sg:
+    segments = []
+    for segment in SEG_SPLIT.split(norm):
+        segment = (segment or "").strip()
+        if not segment:
             continue
-        toks = sg.split()
-        haz = detect_hazards(toks, sg)
-        types = detect_types(toks, sg)
-        if not haz and any(t in ("leak", "water") for t, _ in types) and any_kw(toks, sg, ELECTRICS):
-            haz = [("hazard_electrical_fire", "water near electrics")]
-        segs.append({"s": sg, "haz": haz, "types": [] if haz else types,
-                     "place": detect_place(sg), "prefix": dept_prefix(sg)})
-    gprefix = dept_prefix(norm)
-    for i, sg in enumerate(segs):
-        if sg["place"] is None:
-            for j in list(range(i - 1, -1, -1)) + list(range(i + 1, len(segs))):
-                if segs[j]["place"] is not None:
-                    sg["place"] = segs[j]["place"]
+        words = segment.split()
+        hazards = detect_hazards(words, segment)
+        types = detect_types(words, segment)
+        if not hazards and any(issue_type in ("leak", "water") for issue_type, _ in types) and any_kw(words, segment, ELECTRICS):
+            hazards = [("hazard_electrical_fire", "water near electrics")]
+        segments.append({"s": segment, "haz": hazards, "types": [] if hazards else types,
+                     "place": detect_place(segment), "prefix": dept_prefix(segment)})
+    global_prefix = dept_prefix(norm)
+    for i, segment in enumerate(segments):
+        if segment["place"] is None:
+            for j in list(range(i - 1, -1, -1)) + list(range(i + 1, len(segments))):
+                if segments[j]["place"] is not None:
+                    segment["place"] = segments[j]["place"]
                     break
-    cand = []
-    for sg in segs:
-        cand += [(fam, kw, sg) for fam, kw in sg["haz"]]
-        cand += [(ty, kw, sg) for ty, kw in sg["types"]]
-    if not cand:
-        full = {"place": detect_place(norm), "prefix": gprefix}
-        ty = llm_type(raw) if full["place"] and full["place"][0] == "known" else None
-        if ty and ty != "general":
-            exp["decided_by"] = "rules + LLM (%s)" % LLM_MODEL
-        ty = ty or "general"
-        cand.append((ty, "(no keyword)", full))
-        exp["rules"].append("no known category keyword: filed as '%s'" % ty)
+    candidates = []
+    for segment in segments:
+        candidates += [(family, keyword, segment) for family, keyword in segment["haz"]]
+        candidates += [(issue_type, keyword, segment) for issue_type, keyword in segment["types"]]
+    if not candidates:
+        full = {"place": detect_place(norm), "prefix": global_prefix}
+        issue_type = llm_type(raw) if full["place"] and full["place"][0] == "known" else None
+        if issue_type and issue_type != "general":
+            explanation["decided_by"] = "rules + LLM (%s)" % LLM_MODEL
+        issue_type = issue_type or "general"
+        candidates.append((issue_type, "(no keyword)", full))
+        explanation["rules"].append("no known category keyword: filed as '%s'" % issue_type)
 
     seen = {}
-    for ty, kw, sg in cand:
-        pl = sg["place"]
-        if pl is None:
-            add_clar(res, {"kind": "missing", "message":
+    for issue_type, keyword, segment in candidates:
+        place_info = segment["place"]
+        if place_info is None:
+            add_clar(result, {"kind": "missing", "message":
                 "Where is this happening? Please include the place (known places: %s)." % place_list()})
             continue
-        if pl[0] == "unknown":
-            add_clar(res, {"kind": "unknown", "name": pl[1], "message": unknown_msg(pl[1])})
+        if place_info[0] == "unknown":
+            add_clar(result, {"kind": "unknown", "name": place_info[1], "message": unknown_msg(place_info[1])})
             continue
-        if pl[0] == "ambiguous":
-            add_clar(res, {"kind": "ambiguous", "message":
-                "Which %s? Known places: %s." % (pl[1], place_list())})
+        if place_info[0] == "ambiguous":
+            add_clar(result, {"kind": "ambiguous", "message":
+                "Which %s? Known places: %s." % (place_info[1], place_list())})
             continue
-        place = pl[1]
-        if (place, ty) in seen:
+        place = place_info[1]
+        if (place, issue_type) in seen:
             continue
-        hazard = ty.startswith("hazard_")
-        pri = 1 if hazard else TYPE_PRI[ty]
-        dept = route(place, ty, sg.get("prefix") or gprefix)
+        hazard = issue_type.startswith("hazard_")
+        priority = 1 if hazard else TYPE_PRI[issue_type]
+        dept = route(place, issue_type, segment.get("prefix") or global_prefix)
         if hazard:
             reason = "Safety hazard (%s) at %s: top priority whatever the tone (matched '%s'). Routed to %s." % (
-                HAZARD_LABEL[ty], place, kw, dept)
+                HAZARD_LABEL[issue_type], place, keyword, dept)
         else:
             reason = "%s at %s (matched '%s'). P%d from impact, routed to %s." % (
-                TYPE_LABEL[ty], place, kw, pri, dept)
-        seen[(place, ty)] = {"type": ty, "priority": pri, "place": place, "dept": dept, "reason": reason}
-    res["items"] = list(seen.values())
-    return res
+                TYPE_LABEL[issue_type], place, keyword, priority, dept)
+        seen[(place, issue_type)] = {"type": issue_type, "priority": priority, "place": place, "dept": dept, "reason": reason}
+    result["items"] = list(seen.values())
+    return result

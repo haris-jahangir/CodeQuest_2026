@@ -1,14 +1,13 @@
-"""Business logic, scoring algorithms, trust ledger, crowd priority, and lifecycle management."""
 import math
 import time
 import json
 from backend.db import get_db
 
 PRIORITY_BASE_IMPACT = {
-    1: 100.0,  # P1 Critical (Safety hazard)
-    2: 70.0,   # P2 High
-    3: 40.0,   # P3 Normal
-    4: 15.0,   # P4 Low
+    1: 100.0,
+    2: 70.0,
+    3: 40.0,
+    4: 15.0,
 }
 
 
@@ -32,104 +31,83 @@ USER_ALIASES = {
 }
 
 def get_user(conn, user_id):
-    c = conn.cursor()
-    row = c.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    cur = conn.cursor()
+    row = cur.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
     if not row and user_id in USER_ALIASES:
-        row = c.execute("SELECT * FROM users WHERE id = ?", (USER_ALIASES[user_id],)).fetchone()
+        row = cur.execute("SELECT * FROM users WHERE id = ?", (USER_ALIASES[user_id],)).fetchone()
     return dict(row) if row else None
 
 
 def get_user_trust_weight(conn, user_id, check_brigading=False, issue_id=None):
-    """Calculates effective trust weight for a user.
-    Formula: clamp(0.2 + score/100, 0.2, 1.2) * new_account_factor * brigading_factor
-    """
     user = get_user(conn, user_id)
     if not user:
         return 0.5
     score = user["trust_score"]
     base_weight = clamp(0.2 + (score / 100.0), 0.2, 1.2)
 
-    # New account factor (50% weight for new accounts)
     new_factor = 0.5 if user["is_new"] else 1.0
 
-    # Brigading factor
     brigading_factor = 1.0
     if check_brigading and issue_id:
-        c = conn.cursor()
-        flag = c.execute("SELECT 1 FROM flags WHERE target_type = 'issue' AND target_id = ? AND kind = 'brigading'",
+        cur = conn.cursor()
+        flag = cur.execute("SELECT 1 FROM flags WHERE target_type = 'issue' AND target_id = ? AND kind = 'brigading'",
                          (str(issue_id),)).fetchone()
         if flag:
-            brigading_factor = 0.2  # 80% discount on brigaded issues
+            brigading_factor = 0.2
 
     return base_weight * new_factor * brigading_factor
 
 
 def update_user_trust(conn, user_id, delta, reason, issue_id=None):
-    """Updates user trust score and logs explainable ledger entry."""
-    c = conn.cursor()
+    cur = conn.cursor()
     now = time.time()
-    c.execute("INSERT INTO trust_ledger (user_id, delta, reason, issue_id, created_at) VALUES (?, ?, ?, ?, ?)",
+    cur.execute("INSERT INTO trust_ledger (user_id, delta, reason, issue_id, created_at) VALUES (?, ?, ?, ?, ?)",
               (user_id, delta, reason, issue_id, now))
 
-    # Recalculate trust score as base 50 + sum of deltas
-    total_delta = c.execute("SELECT COALESCE(SUM(delta), 0) FROM trust_ledger WHERE user_id = ?",
+    total_delta = cur.execute("SELECT COALESCE(SUM(delta), 0) FROM trust_ledger WHERE user_id = ?",
                             (user_id,)).fetchone()[0]
     new_score = clamp(50.0 + total_delta, 0.0, 100.0)
 
-    # If user has done several positive actions, remove is_new flag
-    action_count = c.execute("SELECT COUNT(*) FROM trust_ledger WHERE user_id = ?", (user_id,)).fetchone()[0]
+    action_count = cur.execute("SELECT COUNT(*) FROM trust_ledger WHERE user_id = ?", (user_id,)).fetchone()[0]
     is_new = 0 if action_count >= 3 else None
 
     if is_new is not None:
-        c.execute("UPDATE users SET trust_score = ?, is_new = ? WHERE id = ?", (new_score, is_new, user_id))
+        cur.execute("UPDATE users SET trust_score = ?, is_new = ? WHERE id = ?", (new_score, is_new, user_id))
     else:
-        c.execute("UPDATE users SET trust_score = ? WHERE id = ?", (new_score, user_id))
+        cur.execute("UPDATE users SET trust_score = ? WHERE id = ?", (new_score, user_id))
     return new_score
 
 
 def calculate_crowd_priority(conn, issue_id):
-    """Calculates crowd priority score for an issue.
-    Formula:
-      priority_score = base_impact * (1 + log2(1 + sum(min(weight_i, 1.0))))
-    Guarantees:
-      - Safety issues (P1) remain top priority regardless of crowd size.
-      - A single high-trust student cannot push a P4 minor issue past baseline P3 (40.0)
-        unless there are at least K=5 distinct credible members.
-    """
-    c = conn.cursor()
-    issue = c.execute("SELECT * FROM issues WHERE id = ?", (issue_id,)).fetchone()
+    cur = conn.cursor()
+    issue = cur.execute("SELECT * FROM issues WHERE id = ?", (issue_id,)).fetchone()
     if not issue:
         return 0.0, ""
 
     priority = issue["priority"]
     base_impact = PRIORITY_BASE_IMPACT.get(priority, 40.0)
 
-    # Fetch all distinct affected members
-    members = c.execute("SELECT user_id FROM memberships WHERE issue_id = ?", (issue_id,)).fetchall()
-    distinct_users = [m["user_id"] for m in members]
+    members = cur.execute("SELECT user_id FROM memberships WHERE issue_id = ?", (issue_id,)).fetchall()
+    distinct_users = [member["user_id"] for member in members]
 
     capped_weights = []
     weight_details = []
     for uid in distinct_users:
-        w = get_user_trust_weight(conn, uid, check_brigading=True, issue_id=issue_id)
-        cw = min(w, 1.0)  # Capped at 1.0 per person to prevent single-person dominance
-        capped_weights.append(cw)
-        weight_details.append(f"{uid[:8]}: raw={w:.2f}, capped={cw:.2f}")
+        weight = get_user_trust_weight(conn, uid, check_brigading=True, issue_id=issue_id)
+        capped_weight = min(weight, 1.0)
+        capped_weights.append(capped_weight)
+        weight_details.append(f"{uid[:8]}: raw={weight:.2f}, capped={capped_weight:.2f}")
 
     crowd_sum = sum(capped_weights)
     crowd_factor = 1.0 + math.log2(1.0 + crowd_sum)
     score = base_impact * crowd_factor
 
-    # Minor-issue ceiling (FR-P3):
-    # P4 cannot exceed baseline P3 (40.0) unless it has at least 5 distinct members!
     ceiling_applied = False
     if priority == 4:
         if len(distinct_users) < 5 and score > PRIORITY_BASE_IMPACT[3]:
             score = PRIORITY_BASE_IMPACT[3] - 0.1
             ceiling_applied = True
 
-    # P1 Safety floor (FR-P4):
-    # Safety issues stay on top (>= 100.0)
     if priority == 1 and score < 100.0:
         score = 100.0
 
@@ -144,19 +122,17 @@ def calculate_crowd_priority(conn, issue_id):
         "weights": weight_details[:5],
     }
 
-    c.execute("UPDATE issues SET priority_score = ?, base_impact = ? WHERE id = ?",
+    cur.execute("UPDATE issues SET priority_score = ?, base_impact = ? WHERE id = ?",
               (round(score, 2), base_impact, issue_id))
     return round(score, 2), rank_explanation
 
 
 def check_and_flag_brigading(conn, issue_id):
-    """Detects if 4 or more new accounts act within 30 seconds on the same issue."""
-    c = conn.cursor()
+    cur = conn.cursor()
     now = time.time()
     recent_window = now - 30.0
 
-    # Check recent votes by new users
-    recent_new_votes = c.execute("""
+    recent_new_votes = cur.execute("""
         SELECT v.user_id, v.created_at, u.is_new
         FROM votes v
         JOIN users u ON v.user_id = u.id
@@ -164,56 +140,47 @@ def check_and_flag_brigading(conn, issue_id):
     """, (issue_id, recent_window)).fetchall()
 
     if len(recent_new_votes) >= 4:
-        # Check if already flagged
-        existing = c.execute("SELECT 1 FROM flags WHERE target_type = 'issue' AND target_id = ? AND kind = 'brigading'",
+        existing = cur.execute("SELECT 1 FROM flags WHERE target_type = 'issue' AND target_id = ? AND kind = 'brigading'",
                              (str(issue_id),)).fetchone()
         if not existing:
             detail = f"Brigading detected: {len(recent_new_votes)} new accounts voted within 30 seconds. Vote weights discounted by 80%."
-            c.execute("INSERT INTO flags (target_type, target_id, kind, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+            cur.execute("INSERT INTO flags (target_type, target_id, kind, detail, created_at) VALUES (?, ?, ?, ?, ?)",
                       ("issue", str(issue_id), "brigading", detail, now))
-            c.execute("INSERT INTO audit_log (actor_id, actor_name, action, target_type, target_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            cur.execute("INSERT INTO audit_log (actor_id, actor_name, action, target_type, target_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                       ("system", "Security Sentinel", "FLAG_BRIGADING", "issue", str(issue_id), detail, now))
 
-            # Penalize brigading accounts
-            for r in recent_new_votes:
-                update_user_trust(conn, r["user_id"], -10.0, "Brigading detection penalty", issue_id)
+            for row in recent_new_votes:
+                update_user_trust(conn, row["user_id"], -10.0, "Brigading detection penalty", issue_id)
 
             return True
     return False
 
 
 def evaluate_resolution_voting(conn, issue_id):
-    """Evaluates voting results when an issue is in 'Resolved' status.
-    Reopen Rule:
-      - Distinct disputers >= min(2, affected_count)
-      - Disputes sum >= 1.0 (threshold)
-      - Disputes sum > Confirms sum
-    """
-    c = conn.cursor()
-    issue = c.execute("SELECT * FROM issues WHERE id = ?", (issue_id,)).fetchone()
+    cur = conn.cursor()
+    issue = cur.execute("SELECT * FROM issues WHERE id = ?", (issue_id,)).fetchone()
     if not issue or issue["status"] != "Resolved":
         return None
 
     cycle_no = issue["vote_cycle"]
-    votes = c.execute("SELECT * FROM votes WHERE issue_id = ? AND cycle_no = ?", (issue_id, cycle_no)).fetchall()
-    members = c.execute("SELECT user_id FROM memberships WHERE issue_id = ?", (issue_id,)).fetchall()
+    votes = cur.execute("SELECT * FROM votes WHERE issue_id = ? AND cycle_no = ?", (issue_id, cycle_no)).fetchall()
+    members = cur.execute("SELECT user_id FROM memberships WHERE issue_id = ?", (issue_id,)).fetchall()
     affected_count = len(members)
 
     check_and_flag_brigading(conn, issue_id)
 
-    dispute_votes = [v for v in votes if v["choice"] == "dispute"]
-    confirm_votes = [v for v in votes if v["choice"] == "confirm"]
+    dispute_votes = [vote for vote in votes if vote["choice"] == "dispute"]
+    confirm_votes = [vote for vote in votes if vote["choice"] == "confirm"]
 
-    # Calculate weighted sums
     disputes_sum = 0.0
-    for v in dispute_votes:
-        w = get_user_trust_weight(conn, v["user_id"], check_brigading=True, issue_id=issue_id)
-        disputes_sum += w
+    for vote in dispute_votes:
+        weight = get_user_trust_weight(conn, vote["user_id"], check_brigading=True, issue_id=issue_id)
+        disputes_sum += weight
 
     confirms_sum = 0.0
-    for v in confirm_votes:
-        w = get_user_trust_weight(conn, v["user_id"], check_brigading=True, issue_id=issue_id)
-        confirms_sum += w
+    for vote in confirm_votes:
+        weight = get_user_trust_weight(conn, vote["user_id"], check_brigading=True, issue_id=issue_id)
+        confirms_sum += weight
 
     num_disputers = len(dispute_votes)
     min_disputers_needed = min(2, affected_count) if affected_count > 0 else 1
@@ -228,22 +195,21 @@ def evaluate_resolution_voting(conn, issue_id):
     if reopen_triggered:
         reopen_count = issue["reopen_count"] + 1
         new_status = "Reopened"
-        c.execute("""
+        cur.execute("""
             UPDATE issues SET status = ?, reopen_count = ?, updated_at = ? WHERE id = ?
         """, (new_status, reopen_count, now, issue_id))
 
         note_text = (f"Resolution disputed and REOPENED by affected students. "
                      f"{num_disputers} disputers (weighted disputes: {disputes_sum:.2f} vs confirms: {confirms_sum:.2f}). "
                      f"Reopen count: {reopen_count}.")
-        c.execute("INSERT INTO notes (issue_id, author_id, author_name, text, kind, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        cur.execute("INSERT INTO notes (issue_id, author_id, author_name, text, kind, created_at) VALUES (?, ?, ?, ?, ?, ?)",
                   (issue_id, "system", "ReportFix Voting System", note_text, "reopen", now))
 
-        # If reopened 3 times, escalate to Admin with SLA flag
         if reopen_count >= 3:
             esc_detail = f"Issue #{issue_id} has been reopened 3 times! Escalated to Administrator for intervention."
-            c.execute("INSERT INTO flags (target_type, target_id, kind, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+            cur.execute("INSERT INTO flags (target_type, target_id, kind, detail, created_at) VALUES (?, ?, ?, ?, ?)",
                       ("issue", str(issue_id), "sla_escalation", esc_detail, now))
-            c.execute("INSERT INTO audit_log (actor_id, actor_name, action, target_type, target_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            cur.execute("INSERT INTO audit_log (actor_id, actor_name, action, target_type, target_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                       ("system", "Voting Engine", "ESCALATION_ADMIN", "issue", str(issue_id), esc_detail, now))
 
         calculate_crowd_priority(conn, issue_id)
@@ -265,56 +231,50 @@ def evaluate_resolution_voting(conn, issue_id):
 
 
 def close_issue_vote(conn, issue_id, admin_id="system"):
-    """Closes voting and marks issue Closed, rewarding or penalizing voters."""
-    c = conn.cursor()
-    issue = c.execute("SELECT * FROM issues WHERE id = ?", (issue_id,)).fetchone()
-    # Only a resolved issue can be closed. A reopened one goes back to staff;
-    # closing it here would throw away the students' upheld dispute.
+    cur = conn.cursor()
+    issue = cur.execute("SELECT * FROM issues WHERE id = ?", (issue_id,)).fetchone()
     if not issue or issue["status"] != "Resolved":
         return False
 
     cycle_no = issue["vote_cycle"]
-    votes = c.execute("SELECT * FROM votes WHERE issue_id = ? AND cycle_no = ?", (issue_id, cycle_no)).fetchall()
+    votes = cur.execute("SELECT * FROM votes WHERE issue_id = ? AND cycle_no = ?", (issue_id, cycle_no)).fetchall()
     now = time.time()
 
-    c.execute("UPDATE issues SET status = 'Closed', closed_at = ?, updated_at = ? WHERE id = ?",
+    cur.execute("UPDATE issues SET status = 'Closed', closed_at = ?, updated_at = ? WHERE id = ?",
               (now, now, issue_id))
 
-    # Reward confirmers (+2 trust)
-    for v in votes:
-        if v["choice"] == "confirm":
-            update_user_trust(conn, v["user_id"], 2.0, "Vote matched verified resolution", issue_id)
-        elif v["choice"] == "dispute":
-            update_user_trust(conn, v["user_id"], -2.0, "Dispute not upheld by community", issue_id)
+    for vote in votes:
+        if vote["choice"] == "confirm":
+            update_user_trust(conn, vote["user_id"], 2.0, "Vote matched verified resolution", issue_id)
+        elif vote["choice"] == "dispute":
+            update_user_trust(conn, vote["user_id"], -2.0, "Dispute not upheld by community", issue_id)
 
-    # Award reporter +3 trust for successful resolved issue
-    reporter = c.execute("SELECT user_id FROM memberships WHERE issue_id = ? AND kind = 'reporter'",
+    reporter = cur.execute("SELECT user_id FROM memberships WHERE issue_id = ? AND kind = 'reporter'",
                          (issue_id,)).fetchone()
     if reporter:
         update_user_trust(conn, reporter["user_id"], 3.0, "Report successfully resolved and verified", issue_id)
 
-    c.execute("INSERT INTO notes (issue_id, author_id, author_name, text, kind, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+    cur.execute("INSERT INTO notes (issue_id, author_id, author_name, text, kind, created_at) VALUES (?, ?, ?, ?, ?, ?)",
               (issue_id, admin_id, "System / Admin", "Voting cycle concluded. Issue marked CLOSED.", "status_change", now))
-    c.execute("INSERT INTO audit_log (actor_id, actor_name, action, target_type, target_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    cur.execute("INSERT INTO audit_log (actor_id, actor_name, action, target_type, target_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
               (admin_id, "Admin/System", "CLOSE_ISSUE", "issue", str(issue_id), "Issue successfully verified and closed", now))
     return True
 
 
 def get_department_reliability(conn):
-    """Computes resolution reliability score per department (confirm vs dispute ratio)."""
-    c = conn.cursor()
+    cur = conn.cursor()
     depts = ["EE", "CSE", "IS", "Library", "Cafeteria", "Labs"]
     result = []
     for dept in depts:
-        total_resolved = c.execute("""
+        total_resolved = cur.execute("""
             SELECT COUNT(*) FROM issues WHERE department = ? AND status IN ('Resolved', 'Closed', 'Reopened')
         """, (dept,)).fetchone()[0]
 
-        reopened = c.execute("""
+        reopened = cur.execute("""
             SELECT COUNT(*) FROM issues WHERE department = ? AND reopen_count > 0
         """, (dept,)).fetchone()[0]
 
-        closed = c.execute("""
+        closed = cur.execute("""
             SELECT COUNT(*) FROM issues WHERE department = ? AND status = 'Closed'
         """, (dept,)).fetchone()[0]
 
@@ -330,16 +290,14 @@ def get_department_reliability(conn):
 
 
 def get_admin_summary(conn):
-    """Generates structured executive summary of campus health."""
-    c = conn.cursor()
-    total_open = c.execute("SELECT COUNT(*) FROM issues WHERE status NOT IN ('Closed') AND confidential = 0").fetchone()[0]
-    p1_count = c.execute("SELECT COUNT(*) FROM issues WHERE priority = 1 AND status NOT IN ('Closed') AND confidential = 0").fetchone()[0]
-    conf_count = c.execute("SELECT COUNT(*) FROM issues WHERE confidential = 1").fetchone()[0]
-    flagged_count = c.execute("SELECT COUNT(*) FROM flags").fetchone()[0]
+    cur = conn.cursor()
+    total_open = cur.execute("SELECT COUNT(*) FROM issues WHERE status NOT IN ('Closed') AND confidential = 0").fetchone()[0]
+    p1_count = cur.execute("SELECT COUNT(*) FROM issues WHERE priority = 1 AND status NOT IN ('Closed') AND confidential = 0").fetchone()[0]
+    conf_count = cur.execute("SELECT COUNT(*) FROM issues WHERE confidential = 1").fetchone()[0]
+    flagged_count = cur.execute("SELECT COUNT(*) FROM flags").fetchone()[0]
     dept_stats = get_department_reliability(conn)
 
-    # Hotspots: places with multiple issues
-    hotspots = c.execute("""
+    hotspots = cur.execute("""
         SELECT place, COUNT(*) as count
         FROM issues
         WHERE confidential = 0
@@ -349,7 +307,7 @@ def get_admin_summary(conn):
         LIMIT 5
     """).fetchall()
 
-    hotspots_list = [{"place": h["place"], "issue_count": h["count"]} for h in hotspots]
+    hotspots_list = [{"place": spot["place"], "issue_count": spot["count"]} for spot in hotspots]
 
     return {
         "total_active_issues": total_open,
